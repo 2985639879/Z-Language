@@ -16348,3 +16348,60 @@ scope { spawn work(c.value); }              // 真线程 + join
 B 档剩 2 个：`concurrency.z`（103 行：`AtomicI32`、嵌套 scope、`check_cancelled`、detach）、
 `channels.z`（216 行：channel send/recv）—— 需要 **`std/sync` 的 AtomicI32**（`lock xadd`/`cmpxchg`）与 **channel 原语**（`clone`+`futex`）
 C 档：密码学 7 个（2325 行）
+
+## 附 682：M3-308（2026-12-08）— **`AtomicI32` + 嵌套 scope + 取消 + detach + thread_id**；**第 9 个用例解锁**（`concurrency`），8/16 → **9/16**
+
+### 一、能力（`tests/cases/concurrency.z` 全部 6 行两通道逐字节一致）
+
+```
+counter=200        // 2 worker × 100 次原子 add
+nested=400         // 嵌套 scope + 4 worker
+caught=boom        // scope 体返回 error ⇒ 取消子任务 + join + 错误穿到外层 catch
+cancelled=true     // check_cancelled() 真的看到取消
+detached=true      // detach 子任务独立运行，父自旋等到
+thread_ok=true     // thread_id() = gettid(186) 非零
+```
+
+### 二、实现要点（`std/selfexpr.z`，+576/−52）
+
+- **`std.sync` / `std.concurrency` 固定面 shim**：`AtomicI32`（6 方法）+ `new_atomic_i32` + `check_cancelled` + `thread_id`
+  注入（同 `std.collections` 先例 ✓）；`std.channel` 保持具名拒绝 ✓
+- **`fe_zrt_call` 内建发射器**：`lock xadd`/`lock cmpxchg`/`mov`/`xchg` 内联；`zrt_thread_id` = `syscall 186 gettid` ✓
+- **scope 四格栈布局 + `r15` 携带取消格地址**：`push r15; push 计数; push 状态; push 取消; mov r15,rsp`
+  子任务 clone 时继承 r15 ⇒ `check_cancelled()` 读**它所属那层**的取消格 ⇒ **嵌套 scope 各有一格，不是全局标志** ✓
+- **scope 内 `return error.X`**：设取消格 → `join_loop` → join 后错误继续外传 ✓（tag 沿 r9d→edx；每层一格返回记录，上限 16）
+- **`detach`**：复用 clone + 子入口桩，但**不计数、不 join** ✗（不是假 join ✓）
+- **spawn 签名放宽**到 `&T`/`&mut T` 指针形参 ✓
+
+### 三、**原子性实证（不是顺序冒充）**
+
+- 产物字节：`f0 0f c1` = **`lock xadd`** ×2 ✓；`clone` syscall 56 ×8、`wait4` 61 ×4、`gettid` 186 ×1 ✓
+- 压力：4 线程 × 10000 次 × 5 轮 = **40000**，rc=0 ✓
+- （`objdump -d` 对自制 ELF 不可靠 ⇒ 用**字节扫描**才准 ✓）
+
+### 四、验收（**我独立跑的三项**）
+
+| 项 | 结果 |
+|---|---|
+| `concurrency.z` 6 行 | **逐字节一致** ✅（我独立 cmp）|
+| **自举三阶段定点** | **s2 = s3 = 2215767 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **差分** | **identical 176 / differs 0 / refused 8 / unnamed 0** ✅（9 → **8**）|
+| `calc.z` | **未改** ✓；四份探针/fmt/docs/fib：子 agent 在同一源码 4×PASS / OK / PASS / PASS(22) ✅ |
+
+### 五、剩余边界（如实）
+
+- scope 体只支持**一条无载荷 `return error.X;`** ✗；`detach` 子栈进程退出统一释放 ✓
+- `AtomicI64` / `Mutex` / `Condvar` 不在固定面（用到时具名"未定义"）✗
+- `check_cancelled` 与 `std.process` **不可同用**（r15 与 argv 冲突 ⇒ 具名拒绝 ✓）
+- ⚠️ **声明级定宽表 1024 行已满**（`std/selfparse.z` 的 dump 表对拍）：再往 `selfexpr.z` 加顶层声明需先腾位/抬预算（**那是别人的文件，我没动** ✓）
+
+### 六、计数
+
+**16 个 refused：8/16 → 9/16** ✓ **差分 refused：9 → 8** ✓
+
+### 七、下一步
+
+B 档最后一个：`channels.z`（216 行：channel send/recv ⇒ `clone` + `futex` 阻塞）
+C 档：密码学 7 个（2325 行）

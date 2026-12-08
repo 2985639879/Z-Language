@@ -4559,7 +4559,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 1) {
+        FE_CTX_SCOPE_D + 33) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4605,7 +4605,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 1) {
+        FE_CTX_SCOPE_D + 33) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4721,6 +4721,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // r15 在后端生成的代码里**从不使用**（callee-saved，且我们不用它当寄存器分配目标），
     // 所以值在本进程生命周期内不会被踩；不加这个 import 时**一个字节都不发**，
     // 保证既有程序的输出逐字节不变。
+    // **并发切片（M3-288 本轮）**：取消点 `zrt_check_cancelled` 也把 r15 当
+    // "当前 scope 取消格的地址"读（见 fe_scope_stmt）。没有并发的程序 r15 无意义，
+    // 但子任务继承的是父侧的 r15 —— 入口先 `xor r15,r15`（45 31 ff）把基线归零，
+    // 只有源码里出现取消点时才发这 3 字节（不含 `check_cancelled` 的程序一个字节不变）。
+    // 同用 std.process + 取消点的源码在取消点发射处具名拒绝（见 fe_zrt_call kind 7）。
+    if (fe_src_has_word(src, "zrt_check_cancelled")) {
+        *(code + c) = 0x45; // xor r15,r15
+        * (code + (c + 1)) = 0x31;
+        * (code + (c + 2)) = 0xff;
+        c += 3;
+    }
     if (fe_has_import(src, "std.process")) {
         *(code + c) = 0x49;
         * (code + (c + 1)) = 0x89;
@@ -7532,10 +7543,17 @@ const FE_CTX_DYN_NIMPL: usize = 91315;
 const FE_CTX_DYNS: usize = 91316;
 /// **scope 嵌套深度**（M3-307，编译期计数）：0 = 不在任何 `scope { … }` 体内。
 /// `spawn` 只允许出现在 scope 体里（参考实现 E0710 的判据），所以它同时是
-/// "spawn 是否合法"的唯一依据；`scope` 的两个 join 计数格在**运行期栈**上（见
+/// "spawn 是否合法"的唯一依据；scope 的 join 计数格/取消格在**运行期栈**上（见
 /// fe_scope_stmt），不进 ctx。追加在 ctx 尾部 ⇒ 其余所有偏移一个都不动。
 const FE_CTX_SCOPE_D: usize = 92340; // = FE_CTX_DYNS + FE_MAX_SYMS
-const FE_CTX_SIZE: usize = 92341; // = FE_CTX_SCOPE_D + 1
+/// **scope 取消（M3-288 并发切片）**：按深度登记的两张小表（不占具名常量 ——
+/// 声明级 parser 的定宽 dump 表正好 1024 条，这里是 `FE_CTX_SCOPE_D` 之后的
+/// 裸偏移量；改它们时同步改断言里的 `FE_CTX_SIZE = FE_CTX_SCOPE_D + 33`）：
+///   SJ[d]（偏移 = FE_CTX_SCOPE_D + 1 + d，d ∈ 0..16）：第 d 层 scope 体内
+///   `return error.X;` 那条 `jmp join_loop` 的待回填代码偏移（usize_max = 没有）；
+///   SE[d]（偏移 = FE_CTX_SCOPE_D + 17 + d）：本层有没有 error 返回（1 = 有，
+///   scope 出口才发 `test r9d,r9d` 分流块）。每层独立 ⇒ 嵌套 scope 各有一份。
+const FE_CTX_SIZE: usize = 92373; // = FE_CTX_SCOPE_D + 1 + 16 + 16 = FE_CTX_SCOPE_D + 33
 const FE_VK_DYN: usize = 246;
 /// VKIND 取值：**可空 dyn** `?dyn Iface`（三槽：VBASE = tag、+1 = data、+2 = vtable 指针）。
 /// interface 下标 + 1 存在 DYNS；`if (x) |s|` 解包出一个普通 FE_VK_DYN 绑定。
@@ -11372,10 +11390,6 @@ fn fe_io_push(data: *mut u8, ctx: *mut usize, src: str, off: usize, len: usize, 
 }
 
 /// `std.io` 内置：把数据段 `[dstart, dstart+dl)` 写给 fd 1（`write(2)` + 重定位登记）。
-fn fe_io_write_data(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl: usize, err: *mut bool) -> usize {
-    return fe_io_write_data_fd(code, c0, ctx, dstart, dl, 1, err);
-}
-
 /// 同上，但 fd 由调用方给定（1 = stdout，2 = stderr：`?T` 解包失败的 panic 用 fd 2，
 /// 与参考实现 `zrt_panic` 的 `fputs(prefix, stderr)` 对齐）。
 fn fe_io_write_data_fd(code: *mut u8, c0: usize, ctx: *mut usize, dstart: usize, dl: usize, fd:
@@ -21553,9 +21567,24 @@ fn fe_spawn_sig(src: str, to: usize, tl: usize) -> usize {
                         }
                         q += 1;
                         ce_skip_ws(src, &mut q);
+                        // **引用形参（M3-288 并发切片本轮）**：`&T` / `&mut T` 是**一个机器字**
+                        //（pointee 地址），与标量同一条整字通道 —— `spawn worker(&counter)`
+                        // 传的是计数器的地址，子任务直接对它做原子操作。`T` 本身不作检查
+                        //（只按整字传），非标量 pointee 的解引用在目标函数体内按既有
+                        // 字段/下标通道具名拒绝。
+                        var sref = false;
+                        if (q < n and src[q] == 38) {
+                            sref = true;
+                            q += 1;
+                            ce_skip_ws(src, &mut q);
+                            if (q + 3 <= n and kw_at(src, q, "mut")) {
+                                q += 3;
+                                ce_skip_ws(src, &mut q);
+                            }
+                        }
                         let tyo = q;
                         let tya = sx_scan_ident(src, q);
-                        if (tya == tyo or not fe_scalar_int_ty(src, tyo, tya - tyo)) {
+                        if (tya == tyo or (not sref and not fe_scalar_int_ty(src, tyo, tya - tyo))) {
                             return usize_max();
                         }
                         count += 1;
@@ -21619,7 +21648,9 @@ fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
         return c;
     }
     // 会**跳过** scope 退出处 join 的语句：具名拒绝（子任务可能还在跑，join 就丢了，
-    // 那就不再是结构化并发 —— 宁可不收，绝不半对）。
+    // 那就不再是结构化并发 —— 宁可不收，绝不半对）。`return` 不在这张表里：
+    // `return error.X;` 走"设置取消格 → join → 错误外传"的受控出口（见 fe_block_inner
+    // 的 return 分支 + 本函数出口的分流块）；其它 return 形态在那里具名拒绝。
     var sp = bo + 1;
     while (sp + 1 < bend) {
         let nz = fe_mx_noise(src, sp);
@@ -21627,8 +21658,8 @@ fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
             sp = nz;
             continue;
         }
-        if (fe_kw_word(src, sp, "return") or fe_kw_word(src, sp, "break") or fe_kw_word(src, sp,
-            "continue") or fe_kw_word(src, sp, "defer")) {
+        if (fe_kw_word(src, sp, "break") or fe_kw_word(src, sp, "continue") or fe_kw_word(src,
+            sp, "defer")) {
             fe_diag("selfexpr", "error[E0901]: `scope` 体内的 `", src, sp, 6,
                 "` —— 它会跳过 scope 退出处的 join（子任务可能在父任务已经离开 scope 之后还在跑），那就不是结构化并发了；--cc=self 的 scope 体要求是直线代码，退出语句请写在 scope 外面");
             * err = true;
@@ -21636,23 +21667,50 @@ fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
         }
         sp += 1;
     }
-    // 两个 8 字节计数格压在**父栈**上：`[rsp]` = 本 scope 成功 spawn 的个数，
-    // `[rsp+8]` = wait4 的状态字。scope 体里的压/弹都成对，所以退出时 rsp 正好指回来。
+    let sd = *(ctx + FE_CTX_SCOPE_D);
+    if (sd >= 16) {
+        fe_diag("selfexpr", "error[E0901]: `scope` 嵌套超过 ", src, bo, 1,
+            " 层（每层在编译期各占一格取消返回记录，上限 16）：超出即拒；这不是语言不支持而是后端定宽表的容量");
+        * err = true;
+        return c;
+    }
+    // 运行期栈上**四格**（压在父栈上，顺序 = push 顺序的反序）：
+    //   [rsp]    = 本 scope 的取消格（qword：0 = 未取消，1 = 已取消）
+    //   [rsp+8]  = wait4 的状态字
+    //   [rsp+16] = 本 scope 成功 spawn 的计数
+    //   [rsp+24] = 外层 r15（保存值，退出时恢复）
+    // 先保存 r15、再压其余三格，最后 `mov r15,rsp`：r15 从此指向本 scope 的取消格，
+    // spawn 的子线程在 clone 时**继承**这个寄存器值，于是子任务里的
+    // `zrt_check_cancelled`（读 r15）看到的正是"它所属 scope"的取消格 —— 嵌套 scope
+    // 各有一格，互不串；不用全局变量（全局会让并发 scope 互相取消）。
+    * (code + c) = 0x41; // push r15（保存外层）
+    * (code + (c + 1)) = 0x57;
+    c += 2;
     * (code + c) = 0x6a; // push imm8（spawn 计数 = 0）
     * (code + (c + 1)) = 0;
     c += 2;
     * (code + c) = 0x6a; // push imm8（wait4 状态字 = 0）
     * (code + (c + 1)) = 0;
     c += 2;
+    * (code + c) = 0x6a; // push imm8（取消格 = 0）
+    * (code + (c + 1)) = 0;
+    c += 2;
+    * (code + c) = 0x49; // mov r15,rsp（r15 = &取消格）
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0xe7;
+    c += 3;
+    // 本层取消返回记录：没有 error 返回 → SJ = usize_max、SE = 0
+    * (ctx + (FE_CTX_SCOPE_D + 1 + sd)) = usize_max();
+    * (ctx + (FE_CTX_SCOPE_D + 17 + sd)) = 0;
     * pos = bo + 1;
     let tpsc = *(ctx + FE_CTX_SLOT);
     let nssc = *ns;
     let ptdsc = *(ctx + FE_CTX_TAILD);
     * (ctx + FE_CTX_TAILD) = depth + 1;
-    * (ctx + FE_CTX_SCOPE_D) = *(ctx + FE_CTX_SCOPE_D) + 1;
+    * (ctx + FE_CTX_SCOPE_D) = sd + 1;
     c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
         ctl, nc, depth + 1, done, rj, nrj, data, ctx);
-    * (ctx + FE_CTX_SCOPE_D) = *(ctx + FE_CTX_SCOPE_D) - 1;
+    * (ctx + FE_CTX_SCOPE_D) = sd;
     * (ctx + FE_CTX_TAILD) = ptdsc;
     if (*err) {
         return c;
@@ -21665,14 +21723,21 @@ fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
         return c;
     }
     * pos += 1;
-    // ---- join：while ([rsp] != 0) { wait4(-1, 状态字, 0, 0); [rsp] -= 1 } ----
-    let jtop = c;
-    * (code + c) = 0x48; // cmp qword [rsp], 0
+    // ---- join：normal_top（把错误标记 r9d 清零）→ join_loop ----
+    // 正常路径落到 `xor r9d,r9d`；**error 返回路径从体内直接 jmp 到 join_loop**
+    // （跳过清零），于是 r9d 里带着错误 tag 穿过 join，出口分流块据此走返回错误。
+    * (code + c) = 0x45; // xor r9d,r9d（正常路径：没有错误）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xc9;
+    c += 3;
+    let jtop = c; // error 返回点回填到这里
+    * (code + c) = 0x48; // cmp qword [rsp+16], 0
     * (code + (c + 1)) = 0x83;
-    * (code + (c + 2)) = 0x3c;
+    * (code + (c + 2)) = 0x7c;
     * (code + (c + 3)) = 0x24;
-    * (code + (c + 4)) = 0;
-    c += 5;
+    * (code + (c + 4)) = 16;
+    * (code + (c + 5)) = 0;
+    c += 6;
     * (code + c) = 0x0f; // je join_done（rel32 回填）
     * (code + (c + 1)) = 0x84;
     put32le(code, c + 2, 0);
@@ -21698,38 +21763,96 @@ fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
     put32le(code, c + 1, 61);
     c += 5;
     c = cg_b2(code, c, 0x0f, 0x05); // syscall
-    * (code + c) = 0x48; // dec qword [rsp]（回收一个 ⇒ 计数 -1；ECHILD 也减，保证不死等）
+    // dec qword [rsp+16]（回收一个 ⇒ 计数 -1；ECHILD 也减，保证不死等）
+    * (code + c) = 0x48;
     * (code + (c + 1)) = 0xff;
-    * (code + (c + 2)) = 0x0c;
+    * (code + (c + 2)) = 0x4c;
     * (code + (c + 3)) = 0x24;
-    c += 4;
+    * (code + (c + 4)) = 16;
+    c += 5;
     * (code + c) = 0xe9; // jmp join 循环头
     put32le(code, c + 1, 0);
     cg_patch_rel32(code, c + 1, jtop);
     c += 5;
     cg_patch_rel32(code, jdone, c);
-    * (code + c) = 0x48; // add rsp,16（弹掉两个计数格）
+    * (code + c) = 0x4c; // mov r15,[rsp+24]（恢复外层 r15）
+    * (code + (c + 1)) = 0x8b;
+    * (code + (c + 2)) = 0x7c;
+    * (code + (c + 3)) = 0x24;
+    * (code + (c + 4)) = 24;
+    c += 5;
+    * (code + c) = 0x48; // add rsp,32（弹掉四格）
     * (code + (c + 1)) = 0x83;
     * (code + (c + 2)) = 0xc4;
-    * (code + (c + 3)) = 16;
+    * (code + (c + 3)) = 32;
     c += 4;
+    // ---- 出口分流：体内有 `return error.X;` 时，正常路径跳过返回错误块 ----
+    var jskip_err = usize_max();
+    if (*(ctx + (FE_CTX_SCOPE_D + 17 + sd)) != 0) {
+        *(code + c) = 0x45; // test r9d,r9d
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc9;
+        c += 3;
+        * (code + c) = 0x74; // jz 正常出口（rel8 回填）
+        * (code + (c + 1)) = 0;
+        jskip_err = c + 1;
+        c += 2;
+        * (code + c) = 0x44; // mov edx,r9d（错误 tag → 错误通道）
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0xca;
+        c += 3;
+        * (code + c) = 0x31; // xor eax,eax（错误路径没有值）
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        if (*nrj >= FE_MAX_RETS) {
+            fe_diag("selfexpr", "error[E0901]: 返回点表已满（FE_MAX_RETS = 512）", "", 0, 0,
+                "：这个函数的 `return` 太多，尾声回填表装不下");
+            * err = true;
+            return c;
+        }
+        * (rj + *nrj) = c;
+        * nrj += 1;
+        * (code + c) = 0xe9; // jmp 统一尾声
+        put32le(code, c + 1, 0);
+        c += 5;
+        let sj = *(ctx + (FE_CTX_SCOPE_D + 1 + sd));
+        if (sj == usize_max()) {
+            *err = true; // 不应发生：SE=1 必有 SJ
+            return c;
+        }
+        cg_patch_rel32(code, sj, jtop);
+        * (code + (jskip_err)) = ((c as i64) - ((jskip_err + 1) as i64)) as u8;
+    }
     * (ctx + FE_CTX_SLOT) = tpsc;
     fe_sym_rollback(ctx, so, sl, ns, nssc);
     return c;
 }
 
-/// `spawn f(args);`（`*pos` 指向 `spawn`）。**真线程**：mmap 子栈 + `clone` + 子入口桩。
-/// 实参照普通调用求值（标量结果在 rax），先压父栈，再按栈序搬到子栈顶。
+/// `spawn f(args);` / `detach f(args);`（`*pos` 指向关键字）。**真线程**：
+/// mmap 子栈 + `clone` + 子入口桩，实参照普通调用求值（标量结果在 rax），先压父栈，
+/// 再按栈序搬到子栈顶。
+///
+/// `spawn` 与 `detach` 的区别只在**父侧**：spawn 把本 scope 的计数 +1（scope 出口
+/// wait4 回收），detach **不计数也不等待**（游离任务，父任务继续跑；子栈在子进程
+/// 退出后不由父回收 —— 本切片保留映射，进程退出时统一释放。这是如实说明的边界，
+/// 不是 join：父任务绝不等 detach 的目标）。
 fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
     var c = c0;
-    var q = *pos + 5;
+    var is_detach = false;
+    var klen: usize = 5;
+    if (fe_kw_word(src, *pos, "detach")) {
+        is_detach = true;
+        klen = 6;
+    }
+    var q = *pos + klen;
     ce_skip_ws(src, &mut q);
     let to = q;
     let ta = sx_scan_ident(src, q);
     if (ta == to) {
-        fe_diag("selfexpr", "error[E0901]: `spawn` 后面必须是 `函数名(实参)`", src, *pos, 5, "");
+        fe_diag("selfexpr", "error[E0901]: `spawn`/`detach` 后面必须是 `函数名(实参)`", src, *pos, klen,
+            "");
         * err = true;
         return c;
     }
@@ -21737,11 +21860,11 @@ fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
     ce_skip_ws(src, &mut q);
     if (q >= @len(src) or src[q] != 40) {
         fe_diag("selfexpr", "error[E0901]: `spawn", src, *pos, ta - *pos,
-            "` 后面必须是 `函数名(实参)` —— `spawn` 的目标只能是**调用**，不是表达式");
+            "` 后面必须是 `函数名(实参)` —— `spawn`/`detach` 的目标只能是**调用**，不是表达式");
         * err = true;
         return c;
     }
-    if (*(ctx + FE_CTX_SCOPE_D) == 0) {
+    if (not is_detach and *(ctx + FE_CTX_SCOPE_D) == 0) {
         fe_diag("selfexpr", "error[E0901]: `spawn` 不在 `scope` 里", src, *pos, 5,
             " —— 结构化并发要求子任务的生命周期被外层 `scope { … }` 包住（参考实现报 E0710）；把这条 spawn 放进 scope 体里，或用普通函数调用");
         * err = true;
@@ -21817,12 +21940,33 @@ fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
     }
     while (i2 < k) {
         ce_skip_ws(src, pos);
-        let c2 = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
-            cto, ctl, nc, ctx);
-        if (*err) {
-            return c2;
+        // **裸 `&T` 引用形参实参**（`spawn worker(&counter)` / `spawn cancellable_worker(flag)`
+        // 里的引用词）：传的是**槽里的地址本身**（与本后端用户调用的"引用实参"分支同语义；
+        // 子任务拿到指针后直接对共享对象做原子操作）。不走 fe_expr —— 它对整个 REF 符号
+        // 按"值使用"具名拒绝，而这里要的正是那个地址词。
+        var sref_hit = false;
+        if (sc_tk_start(src, *pos)) {
+            let spo = *pos;
+            let spa = sx_scan_ident(src, spo);
+            var spq = spa;
+            ce_skip_ws(src, &mut spq);
+            if (spa > spo and spq < @len(src) and (src[spq] == 44 or src[spq] == 41)) {
+                let ssym = fe_sym_find(so, sl, *ns, src, spo, spa - spo);
+                if (ssym != usize_max() and *(ctx + FE_CTX_VKIND + ssym) == FE_VK_REF) {
+                    c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + ssym)); // 地址词 → rax
+                    * pos = spa; // 消费掉这个实参（与 fe_expr 同约定：停在实参结束处）
+                    sref_hit = true;
+                }
+            }
         }
-        c = c2;
+        if (not sref_hit) {
+            let c2 = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
+                cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c2;
+            }
+            c = c2;
+        }
         * (code + c) = 0x50; // push rax（实参先上父栈，等一下按栈序搬到子栈）
         c += 1;
         ce_skip_ws(src, pos);
@@ -21953,11 +22097,15 @@ fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
     put32le(code, c + 2, 0);
     let js_skip = c + 2;
     c += 6;
-    * (code + c) = 0x48; // inc qword [rsp]（父侧：本 scope 成功 spawn 计数 +1）
-    * (code + (c + 1)) = 0xff;
-    * (code + (c + 2)) = 0x04;
-    * (code + (c + 3)) = 0x24;
-    c += 4;
+    if (not is_detach) {
+        // inc qword [rsp+16]（父侧：本 scope 成功 spawn 计数 +1；计数格在四格布局的第三格）
+        *(code + c) = 0x48;
+        * (code + (c + 1)) = 0xff;
+        * (code + (c + 2)) = 0x44;
+        * (code + (c + 3)) = 0x24;
+        * (code + (c + 4)) = 16;
+        c += 5;
+    }
     let skip_c = c;
     * (code + c) = 0xe9; // jmp 汇合（父线程跳过子入口桩）
     put32le(code, c + 1, 0);
@@ -22169,8 +22317,18 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 continue;
             }
         }
-        // **`spawn f(args);`（M3-307）**：真线程（mmap 子栈 + `clone`），不是顺序调用。
+        // **`spawn f(args);` / `detach f(args);`（M3-307；detach 本轮）**：
+        // 真线程（mmap 子栈 + `clone`），不是顺序调用。`detach` 不计数、不 join。
         if (fe_kw_word(src, *pos, "spawn") and fe_sym_find(so, sl, *ns, src, *pos, 5) ==
+            usize_max()) {
+            c = fe_spawn_stmt(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            continue;
+        }
+        if (fe_kw_word(src, *pos, "detach") and fe_sym_find(so, sl, *ns, src, *pos, 6) ==
             usize_max()) {
             c = fe_spawn_stmt(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
                 nf, cs, cto, ctl, nc, ctx);
@@ -22395,6 +22553,90 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 * (ctx + FE_CTX_DEF_SAV) = dsv;
             }
             * pos = de9;
+            continue;
+        }
+        // **scope 体内的 `return error.X;`（M3-288 并发切片）**：结构化并发的取消出口。
+        // 语义（RFC-0009）：scope body 以错误结束时 → 设置本 scope 的取消格（子任务在
+        // `check_cancelled()` 观察点看到）→ **join 全部子任务** → 错误继续向外交给调用方。
+        // 发射：`mov qword [rsp],1`（rsp = 本 scope 的取消格，见 fe_scope_stmt 的四格布局）
+        // + `mov r9d,etag`（错误 tag 穿过 join；r9 在 join 序列里不被使用，
+        // syscall 也不破坏它）+ `jmp join_loop`（回填）。scope 出口的分流块负责
+        // "edx = r9d; eax = 0; jmp 统一尾声"。
+        //
+        // 具名拒绝（绝不半对）：非可失败函数、未声明的错误变体、带载荷、同一 scope 里
+        // 第二条 error 返回（每层只有一格取消返回记录 FE_CTX_SJ）、以及普通值返回
+        //（`return x;` / `return;` —— 它们会跳过 join 或语义不明，留待下一轮）。
+        if (kw_at(src, *pos, "return") and *(ctx + FE_CTX_SCOPE_D) != 0) {
+            var rs = *pos + 6;
+            ce_skip_ws(src, &mut rs);
+            if (not fe_kw(src, rs, "error")) {
+                fe_diag("selfexpr", "error[E0901]: `scope` 体内的 `return` 只支持 `return error.变体;`",
+                    src, *pos, 6,
+                    "：scope 的取消语义是「body 以错误结束 → 取消子任务 → join → 错误外传」；值返回 / 裸 `return;` 在这条出口上还没有定义（会跳过 join），本切片具名拒绝 —— 把值返回写在 scope 外面");
+                * err = true;
+                return c;
+            }
+            if (*(ctx + FE_CTX_FALL) == 0) {
+                fe_diag("selfexpr", "error[E0901]: 非可失败函数里的 `scope { … return error.…; }`", src,
+                    *pos, 6, "：被调方签名里没有错误通道（`!T` / `Set!T`），错误无处外传");
+                * err = true;
+                return c;
+            }
+            let sd2 = *(ctx + FE_CTX_SCOPE_D) - 1;
+            if (*(ctx + (FE_CTX_SCOPE_D + 1 + sd2)) != usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: 同一个 `scope` 里出现了第二条 error 返回", src, *pos, 6,
+                    "：每层 scope 只有一格取消返回记录（FE_CTX_SJ），本切片只支持一条 `return error.X;`；把错误种类收敛成一条，或在 scope 外面再分支");
+                * err = true;
+                return c;
+            }
+            rs += 5;
+            ce_skip_ws(src, &mut rs);
+            if (ce_peek(src, rs) != 46) {
+                *err = true;
+                return c;
+            }
+            rs += 1;
+            ce_skip_ws(src, &mut rs);
+            let eo2 = rs;
+            rs = sx_scan_ident(src, rs);
+            let el2 = rs - eo2;
+            if (el2 == 0) {
+                *err = true;
+                return c;
+            }
+            ce_skip_ws(src, &mut rs);
+            if (ce_peek(src, rs) == 40) {
+                fe_diag("selfexpr", "error[E0901]: scope 取消出口上的错误载荷 `error.", src, eo2, el2,
+                    "(…)`：本切片的取消出口只带错误 tag（载荷通道留待下一轮）；把载荷写进 `catch` 之后的分支");
+                * err = true;
+                return c;
+            }
+            if (ce_peek(src, rs) != 59) {
+                *err = true;
+                return c;
+            }
+            let etag2 = fe_err_tag_here(ctx, src, eo2, el2);
+            if (etag2 == 0) {
+                *err = true; // 未声明的错误变体（与普通 return error 同一判据）
+                return c;
+            }
+            * pos = rs + 1;
+            * (ctx + FE_CTX_LASTK + depth) = 1;
+            * (code + c) = 0x48; // mov qword [rsp],1（取消格 = 已取消）
+            * (code + (c + 1)) = 0xc7;
+            * (code + (c + 2)) = 0x04;
+            * (code + (c + 3)) = 0x24;
+            put32le(code, c + 4, 1);
+            c += 8;
+            * (code + c) = 0x41; // mov r9d,etag
+            * (code + (c + 1)) = 0xb9;
+            put32le(code, c + 2, etag2 as u32);
+            c += 6;
+            * (code + c) = 0xe9; // jmp join_loop（scope 出口回填）
+            put32le(code, c + 1, 0);
+            * (ctx + (FE_CTX_SCOPE_D + 1 + sd2)) = c + 1;
+            * (ctx + (FE_CTX_SCOPE_D + 17 + sd2)) = 1;
+            c += 5;
             continue;
         }
         if (kw_at(src, *pos, "return")) {
@@ -28697,7 +28939,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 }
                 // 前向引用：把**刚登记的那条调用点**标成"待终审"（2）。`*nc - 1` 就是它 ——
                 // fe_primary 把所有实参求值完之后才登记本次调用，所以它一定排在最后。
-                if (fwd4) {
+                // **`zrt_*` 内建例外**（M3-288 并发切片）：内建调用整体内联、**不登记**
+                // 调用点 —— `*nc` 可能保持不变，绝不能把别的调用误标成"待终审"。
+                if (fwd4 and not (cl4 > 4 and fe_slice_is(src, co4, 4, "zrt_") and not
+                    fe_src_has_fn_named(src, co4, cl4))) {
                     if (*nc == 0) {
                         *err = true;
                         return c;
@@ -34136,6 +34381,242 @@ fn fe_try_inline(code: *mut u8, c0: usize, src: str, cno: usize, cnl: usize, nar
     return true;
 }
 
+/// ---------------------------------------------------------------------------
+/// **`zrt_*` 内建发射（M3-288 并发切片本轮）**
+///
+/// std.sync / std.concurrency 的固定面 shim 把 AtomicI32 的方法与取消点/线程 id
+/// 落到这批名字上。它们**不进函数表**（shim 里连 `extern fn` 声明都没有）：调用点在
+/// fe_primary 的调用分支里按名字识别后**整体内联**，机器码全是 syscall 直连 /
+/// `lock` 前缀指令 —— 原子性来自 `lock xadd` / `lock cmpxchg` 本身（两个线程各加
+/// 100 次能得到 200，靠的就是这条前缀，不是顺序执行）。
+///
+/// 已知边界（如实）：
+///   * 只认这 8 个名字；别的 `zrt_*` 调用仍然走"未知函数"具名诊断；
+///   * `zrt_check_cancelled` 读 **r15**（= 当前 scope 取消格的地址，见 fe_scope_stmt）；
+///     它与 `import std.process` 的 argv 指针共用 r15 —— 两者同用一份源码时具名拒绝；
+///   * 形参类型不做静态检查（与整个后端一致）：`&AtomicI32` 实参按整字传指针。
+/// ---------------------------------------------------------------------------
+
+/// 调用名 → 内建类别（0 = 不是内建）。名字由 shim 产生，与 runtime/zrt.c 的 ABI 同名。
+/// 发一条 `zrt_*` 内建调用：实参逐个求值进帧槽（与普通调用同一纪律：实参位置的
+/// 嵌套调用覆盖不到已装好的寄存器），然后按类别发射内联机器码。返回新代码游标。
+fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize,
+    cno: usize, cnl: usize) -> usize {
+    var c = c0;
+    // 名字 → 内建类别（1 add / 2 sub / 3 load / 4 store / 5 xchg / 6 cas /
+    // 7 check_cancelled / 8 thread_id）。调用点按 `zrt_` 前缀进来，未实现的名字
+    // 在这里具名拒绝（绝不静默当作普通调用）。
+    var kind: usize = 0;
+    if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_add")) {
+        kind = 1;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_sub")) {
+        kind = 2;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_load")) {
+        kind = 3;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_store")) {
+        kind = 4;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_xchg")) {
+        kind = 5;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_atomic_i32_cas")) {
+        kind = 6;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_check_cancelled")) {
+        kind = 7;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_thread_id")) {
+        kind = 8;
+    } else {
+        fe_diag("selfexpr", "error[E0901]: 未实现的 `zrt_` 内建 `", src, cno, cnl,
+            "`：--cc=self 的并发固定面只有 zrt_atomic_i32_{add,sub,load,store,xchg,cas}、zrt_check_cancelled、zrt_thread_id");
+        * err = true;
+        return c;
+    }
+    // 本类别的形参个数（多一个都具名拒绝）。
+    var want: usize = 2;
+    if (kind == 7 or kind == 8) {
+        want = 0;
+    } else if (kind == 3) {
+        want = 1;
+    } else if (kind == 6) {
+        want = 3;
+    }
+    let abase = cg_slot_take(ctx, 3);
+    if (abase == usize_max()) {
+        *err = true; // cg_slot_take 已具名
+        return c;
+    }
+    var nargs: usize = 0;
+    while (true) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+            break;
+        }
+        if (nargs >= 3) {
+            fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参超过 3 个", src, 0, 0,
+                "：这批内建（原子 add/sub/load/store/xchg/cas 与取消点/线程 id）最多接收 3 个实参（指针 / 值 1 / 值 2）");
+            * err = true;
+            return c;
+        }
+        // **裸 `&T` 引用形参实参**（`zrt_atomic_i32_add(self, d)` 里的 `self`）：传的是
+        // 槽里的**地址本身**（与本后端用户调用的"引用实参"分支同一语义 —— 内建的
+        // 形参类型通道是整字，指针词直接传）。不走 fe_expr：它对整个 REF 符号按
+        // "值使用"具名拒绝，而这里要的正是那个地址词。
+        var zref_hit = false;
+        if (sc_tk_start(src, *pos)) {
+            let zo = *pos;
+            let za = sx_scan_ident(src, zo);
+            var zq = za;
+            ce_skip_ws(src, &mut zq);
+            if (za > zo and zq < @len(src) and (src[zq] == 44 or src[zq] == 41)) {
+                let zsym = fe_sym_find(so, sl, *ns, src, zo, za - zo);
+                if (zsym != usize_max() and *(ctx + FE_CTX_VKIND + zsym) == FE_VK_REF) {
+                    c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + zsym)); // 地址词 → rax
+                    c = cg_st_rax(code, c, abase + nargs);
+                    * pos = za;
+                    zref_hit = true;
+                }
+            }
+        }
+        if (not zref_hit) {
+            c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+                cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+            c = cg_st_rax(code, c, abase + nargs);
+        }
+        nargs += 1;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) == 44) {
+            *pos += 1;
+            continue;
+        }
+        if (ce_peek(src, *pos) == 41) {
+            *pos += 1;
+            break;
+        }
+        fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参表：期望 `,` 或 `)`", src, 0, 0, "");
+        * err = true;
+        return c;
+    }
+    if (nargs != want) {
+        fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参个数不符", src, 0, 0,
+            "：原子 add/sub/store/xchg 各收 2 个（指针 + 值）、load 收 1 个（指针）、cas 收 3 个（指针 + expected + desired）、取消点与线程 id 不收实参");
+        * err = true;
+        return c;
+    }
+    // 实参已在槽里；下面按类别搬进寄存器并发射。所有形态都不调用任何函数、
+    // 不踩 rbp 之外的 callee-saved（`syscall` 会破坏 rcx/r11，这里两个都不承载值）。
+    if (kind == 1 or kind == 2) {
+        // add/sub：ptr → rdi、d → esi（低 32 位就是 i32 的精确位型）；sub 先取负。
+        // `lock xadd r/m32, r32` 返回**旧值**（与 runtime/zrt.c 的 zrt_atomic_i32_add 同 ABI），
+        // 再 movsxd 成 64 位精确值。
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-ptr]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 1); // mov rsi,[rbp-d]
+        if (kind == 2) {
+            *(code + c) = 0xf7; // neg esi
+            * (code + (c + 1)) = 0xde;
+            c += 2;
+        }
+        * (code + c) = 0xf0; // lock xadd [rdi],esi
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xc1;
+        * (code + (c + 3)) = 0x37;
+        c += 4;
+        * (code + c) = 0x48; // movsxd rax,esi（旧值，i32 → 64 位精确）
+        * (code + (c + 1)) = 0x63;
+        * (code + (c + 2)) = 0xc6;
+        c += 3;
+    } else if (kind == 3) {
+        // load：mov eax,[rdi] + movsxd（i32 → 64 位精确值）
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-ptr]
+        * (code + c) = 0x8b; // mov eax,[rdi]
+        * (code + (c + 1)) = 0x07;
+        c += 2;
+        * (code + c) = 0x48; // movsxd rax,eax
+        * (code + (c + 1)) = 0x63;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+    } else if (kind == 4) {
+        // store：mov [rdi],esi（普通 mov 写 32 位对齐标量在本模型里就是原子读改写之外的
+        // 单写：x86-64 保证对齐的 32 位 store 对其它核是不可分割可见的）
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-ptr]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 1); // mov esi,[rbp-v]
+        * (code + c) = 0x89; // mov [rdi],esi
+        * (code + (c + 1)) = 0x37;
+        c += 2;
+    } else if (kind == 5) {
+        // xchg：xchg [rdi],esi 返回旧值（x86 的 xchg 隐含 lock 语义）
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-ptr]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 1); // mov esi,[rbp-v]
+        * (code + c) = 0x87; // xchg [rdi],esi
+        * (code + (c + 1)) = 0x37;
+        c += 2;
+        * (code + c) = 0x48; // movsxd rax,esi
+        * (code + (c + 1)) = 0x63;
+        * (code + (c + 2)) = 0xc6;
+        c += 3;
+    } else if (kind == 6) {
+        // cas：expected → eax（cmpxchg 的比较器）、desired → esi；
+        // `lock cmpxchg [rdi],esi`，成功标志 → al → rax（bool 0/1）
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-ptr]
+        c = cg_fslot(code, c, 0x48, 0x8b, 0, abase + 1); // mov rax,[rbp-expected]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 2); // mov rsi,[rbp-desired]
+        * (code + c) = 0xf0; // lock cmpxchg [rdi],esi
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xb1;
+        * (code + (c + 3)) = 0x37;
+        c += 4;
+        * (code + c) = 0x0f; // sete al
+        * (code + (c + 1)) = 0x94;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x48; // movzx rax,al
+        * (code + (c + 1)) = 0x0f;
+        * (code + (c + 2)) = 0xb6;
+        * (code + (c + 3)) = 0xc0;
+        c += 4;
+    } else if (kind == 7) {
+        // check_cancelled：rax = 当前 scope 的取消格（地址在 r15，见 fe_scope_stmt）。
+        // r15 == 0 = 不在任何 scope 里（或本编译没有并发）：返回 0（未取消）。
+        // 与 std.process 的 argv 指针共用 r15 —— 同用一份源码时具名拒绝（绝不读错地址）。
+        if (fe_has_import(src, "std.process")) {
+            fe_diag("selfexpr", "error[E0901]: `check_cancelled` 与 `import std.process` 同用一份源码",
+                src, 0, 0,
+                "：取消标志的地址与 argv 指针共用 r15 这一个寄存器，--cc=self 还没有第二份 TLS 通道 —— 把两者拆到两次编译，或用参考后端");
+            * err = true;
+            return c;
+        }
+        * (code + c) = 0x31; // xor eax,eax
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        * (code + c) = 0x4d; // test r15,r15
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xff;
+        c += 3;
+        * (code + c) = 0x74; // jz +3（r15=0：未取消 —— 跳过下面 3 字节的取消格读取）
+        * (code + (c + 1)) = 3;
+        c += 2;
+        * (code + c) = 0x49; // mov rax,[r15]（取消格是 qword：0 = 未取消，1 = 已取消）
+        * (code + (c + 1)) = 0x8b;
+        * (code + (c + 2)) = 0x07;
+        c += 3;
+    } else {
+        // thread_id：SYS_gettid(186) —— 我们的"线程"是 CLONE_VM 的 SIGCHLD 子进程，
+        // gettid 返回它自己的 tid（= 它的 pid），主线程返回主 pid，两者都非零。
+        *(code + c) = 0xb8; // mov eax,186
+        put32le(code, c + 1, 186);
+        c += 5;
+        c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    }
+    if (not cg_slot_mark(ctx, abase)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
 /// **最后一个实参是常驻寄存器的 i64 形参**（M3-292）：`fib(n)` → `mov rdi,rbx`；
 /// `fib(n - 1)` → `lea rdi,[rbx-1]`。
 ///
@@ -35630,6 +36111,14 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     * err = true;
                     return c0;
                 }
+            }
+            // **`zrt_*` 内建**（M3-288 并发切片）：std.sync / std.concurrency shim 的
+            // 原子操作与取消点/线程 id 落在这批名字上。判据：名字是内建、且**不是**
+            // 本源码里的顶层函数（用户真定义了同名 fn 时让位给普通调用，绝不劫持）。
+            if (mrecv == usize_max() and cnl > 4 and fe_slice_is(src, cno, 4, "zrt_") and not
+                fe_src_has_fn_named(src, cno, cnl)) {
+                return fe_zrt_call(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, ctx, cno, cnl);
             }
             var nargs: usize = 0;
             // **单实参直通 `rdi`**（M3-288 第 164 轮）：`f(x)` 只有一个标量实参时，把结果
@@ -38730,14 +39219,49 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `selfexpr`（源码里写的是 `selfexpr.compile_fn_exit(…)`，不是 `std.selfexpr.…`）。
             // 自举三件套：`std.selfexpr`（后端本体）、`std.selfelf`（ELF 包装）、
             // `std.selfpe`（PE 包装）都要**真的合并源码**并按限定符调用。
-            // **并发/通道模块也走"合并源码"这条路**（M3-288 第 292 轮）：它们只有
-            // 321/217/58 行，能被当成普通 Z 代码编译；真正缺的是它们调用的
-            // `zrt_*` 运行时（`runtime/zrt.c` 是 C 实现，`--cc=self` 够不着）。
-            // 合并之后拒绝点会落到**具体的 `zrt_*` 调用**上，诊断因此可操作
-            // （以前只报一句"import std.sync 不支持"，等于什么都没说）。
+            // **并发/通道模块（M3-288 第 292 轮起）**：`std.channel` 仍走"合并源码"
+            //（拒绝点落在它自己的 class / `zrt_*` 调用上，诊断可操作）；
+            // `std.sync` / `std.concurrency`（M3-288 并发切片本轮）改为**固定面 shim 注入**：
+            // 它们的真实源码是 `pub class AtomicI32/Mutex/…`（本后端没有 class），合并必拒。
+            // 注入的 shim 只含本切片能**真编译**的部分：`AtomicI32`（struct + 方法，方法体
+            // 调 `zrt_atomic_i32_*` 内建，原子性由发射点的 `lock` 前缀指令保证）、
+            // `new_atomic_i32`、`check_cancelled`、`thread_id`。shim 里没注入的名字
+            //（`AtomicI64` / `Mutex` / `Condvar` / `new_mutex` / `new_condvar`…）仍然不存在，
+            // 用到时得到具名"未定义"诊断，绝不静默。
+            if (std_sort == 0 and ((nlen == 8 and fe_slice_is(src, no, 8, "std.sync")) or (nlen
+                == 15 and fe_slice_is(src, no, 15, "std.concurrency")))) {
+                if (imn < FE_MAX_IMPORTS) {
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                // 两个 shim：`sync` 给 AtomicI32 面；`concurrency` 给取消点 + 线程 id 面。
+                var shim: str = "";
+                if (nlen == 8) {
+                    let shim_s: str = "pub struct AtomicI32 {\n    value: i32\n\n    fn add(self: &AtomicI32, d: i32) -> i32 {\n        return zrt_atomic_i32_add(self, d);\n    }\n\n    fn sub(self: &AtomicI32, d: i32) -> i32 {\n        return zrt_atomic_i32_sub(self, d);\n    }\n\n    fn load(self: &AtomicI32) -> i32 {\n        return zrt_atomic_i32_load(self);\n    }\n\n    fn store(self: &AtomicI32, v: i32) -> void {\n        zrt_atomic_i32_store(self, v);\n    }\n\n    fn xchg(self: &AtomicI32, v: i32) -> i32 {\n        return zrt_atomic_i32_xchg(self, v);\n    }\n\n    fn cas(self: &AtomicI32, expected: i32, desired: i32) -> bool {\n        return zrt_atomic_i32_cas(self, expected, desired);\n    }\n}\n\npub fn new_atomic_i32(v: i32) -> AtomicI32 {\n    return AtomicI32 { value: v };\n}\n";
+                    shim = shim_s;
+                } else {
+                    let shim_c: str = "pub fn check_cancelled() -> !void {\n    if (zrt_check_cancelled() != 0) {\n        return error.cancelled;\n    }\n    return;\n}\n\npub fn thread_id() -> u64 {\n    return zrt_thread_id();\n}\n";
+                    shim = shim_c;
+                }
+                if (tot + @len(shim) + 1 > FE_MAX_SRC) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: merged source exceeds FE_MAX_SRC while injecting a std.sync/std.concurrency shim",
+                        src, 0, 0, "");
+                    * ok = false;
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                tot = fe_pb_push(buf, tot, shim, 0, @len(shim));
+                * (buf + tot) = 10;
+                tot += 1;
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
             if (std_sort == 0 and ((nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) or (nlen
-                == 8 and fe_slice_is(src, no, 8, "std.sync")) or (nlen == 11 and fe_slice_is(src, no,
-                11, "std.channel")) or (nlen == 15 and fe_slice_is(src, no, 15, "std.concurrency")))) {
+                == 11 and fe_slice_is(src, no, 11, "std.channel")))) {
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
                     imlen[imn] = nlen - 4;
