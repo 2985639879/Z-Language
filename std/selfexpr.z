@@ -6863,139 +6863,6 @@ fn fe_main_returns_int(src: str) -> bool {
     return false;
 }
 
-fn fe128() -> [128]usize {
-    return [128]usize{
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0
-    };
-}
-
 fn fe1() -> [1]usize {
     return [1]usize{ 0 };
 }
@@ -21527,7 +21394,7 @@ fn fe_scalar_int_ty(src: str, off: usize, len: usize) -> bool {
 /// 返回类型是标量整型/bool/void（`void` 也是标量出口，甲方的 `mov edi,eax` 安全）。
 /// 结构体形参要地址、`str`/切片要两字、结构体返回要 sret 槽、`!T` 要错误 tag ——
 /// 桩里都得另铺 ABI，本切片不做，这里显式返回 `usize_max()` 让调用点具名拒绝。
-fn fe_spawn_sig(src: str, to: usize, tl: usize) -> usize {
+fn fe_spawn_sig(src: str, to: usize, tl: usize, ctx: *mut usize) -> usize {
     let n = @len(src);
     var i: usize = 0;
     while (i < n) {
@@ -21584,7 +21451,8 @@ fn fe_spawn_sig(src: str, to: usize, tl: usize) -> usize {
                         }
                         let tyo = q;
                         let tya = sx_scan_ident(src, q);
-                        if (tya == tyo or (not sref and not fe_scalar_int_ty(src, tyo, tya - tyo))) {
+                        if (tya == tyo or (not sref and not fe_scalar_int_ty(src, tyo, tya - tyo)
+                            and fe_ctx_find_struct(ctx, src, tyo, tya - tyo) == usize_max())) {
                             return usize_max();
                         }
                         count += 1;
@@ -21919,7 +21787,7 @@ fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
         * err = true;
         return c;
     }
-    let k = fe_spawn_sig(src, to, ta - to);
+    let k = fe_spawn_sig(src, to, ta - to, ctx);
     if (k == usize_max()) {
         fe_diag("selfexpr", "error[E0901]: `spawn` 的目标 `", src, to, ta - to,
             "` 的签名超出本切片：--cc=self 的 spawn 只支持 **0..4 个标量整型/bool 形参** 与 **标量整型/bool/void 返回**；结构体/`str`/切片形参与返回、`!T`/`?T` 返回都要在子线程入口桩里铺另一套 ABI（sret 槽 / 两字返回 / 错误 tag），本切片不做");
@@ -21959,7 +21827,62 @@ fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut 
                 }
             }
         }
+        var sstruct_hit = false;
         if (not sref_hit) {
+            // 结构体值实参（`spawn producer(ch.dup())`）：先把返回结构体的调用物化到临时槽，
+            // 再把**地址**压进子栈实参格。callee 的结构体序言本来就按地址 copy-in。
+            let svo = *pos;
+            let sva = sx_scan_ident(src, svo);
+            var svq = sva;
+            ce_skip_ws(src, &mut svq);
+            var sno = svo;
+            var snl = sva - svo;
+            if (svq < @len(src) and src[svq] == 46) {
+                svq += 1;
+                ce_skip_ws(src, &mut svq);
+                sno = svq;
+                let sma = sx_scan_ident(src, svq);
+                snl = sma - svq;
+                svq = sma;
+                ce_skip_ws(src, &mut svq);
+            }
+            if (svq < @len(src) and src[svq] == 40) {
+                let send = fe_call_end(src, svo);
+                if (send != usize_max()) {
+                    var sle = send;
+                    ce_skip_ws(src, &mut sle);
+                    if (sle < @len(src) and (src[sle] == 44 or src[sle] == 41)) {
+                        let sr1 = fe_fn_ret_struct1(ctx, src, sno, snl);
+                        if (sr1 != 0) {
+                            let sri = sr1 - 1;
+                            let snf = *(ctx + FE_CTX_ST_NF + sri);
+                            let stb = cg_slot_take(ctx, snf);
+                            if (stb == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            var sz: usize = 0;
+                            while (sz < snf) {
+                                c = cg_st_imm_q(code, c, stb + sz, 0);
+                                sz += 1;
+                            }
+                            * (ctx + FE_CTX_PSRET) = stb;
+                            * (ctx + FE_CTX_PSREG) = 1;
+                            let sc2 = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            * (ctx + FE_CTX_PSRET) = usize_max();
+                            if (*err) {
+                                return sc2;
+                            }
+                            c = cg_fslot(code, sc2, 0x48, 0x8d, 0, stb); // lea rax,[rbp-临时槽]
+                            * pos = send;
+                            sstruct_hit = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (not sref_hit and not sstruct_hit) {
             let c2 = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf,
                 cs, cto, ctl, nc, ctx);
             if (*err) {
@@ -27992,6 +27915,18 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         return c;
                     }
                     let ca5 = sx_scan_ident(src, call_o);
+                    // 方法调用 `recv.m(...)`：可失败性/返回类型看 `.` 后的方法名，
+                    // 而不是接收者变量名（通道 generic method 已单态化为唯一顶层函数名）。
+                    var cno5 = call_o;
+                    var cnl5 = ca5 - call_o;
+                    var cm5 = ca5;
+                    ce_skip_ws(src, &mut cm5);
+                    if (cm5 < call_e and src[cm5] == 46) {
+                        cm5 += 1;
+                        ce_skip_ws(src, &mut cm5);
+                        cno5 = cm5;
+                        cnl5 = sx_scan_ident(src, cm5) - cm5;
+                    }
                     if (memp5 == 3 or memp5 == 1) {
                         // `mem.heap_free` / `mem.align_up` 在 --cc=self 里都没有错误通道：
                         // `try` / `catch` 无意义（参考实现同样拒绝）。
@@ -28007,12 +27942,12 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // `fe_fn_fallible` 查不到它 ⇒ 先认模块名，不要误判成"前向引用"。
                     let isfs5 = ca5 - call_o == 2 and fe_slice_is(src, call_o, 2, "fs");
                     if (not isfs5 and memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src,
-                        call_o, ca5 - call_o) == 2) {
+                        cno5, cnl5) == 2) {
                         *err = true; // 已知被调方不可失败：`try`/`catch` 无意义，显式拒绝
                         return c;
                     }
                     if (not isfs5 and memp5 == 0 and arena_p5 == 0 and fe_fn_fallible(ctx, src,
-                        call_o, ca5 - call_o) == 0) {
+                        cno5, cnl5) == 0) {
                         fe_diag("selfexpr", "error[E0901]: `try`/`catch` 的被调方 `", src, call_o,
                             ca5 - call_o,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
@@ -28033,17 +27968,16 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // **可失败 `!str` 调用的两格目标**（ptr 在 rax、len 在 r11）：`try` 形态同样
                     // 需要一个两格目标槽，这条路径没准备 ⇒ **具名拒绝**，绝不静默（M3-288）。
                     if (is_try5 and memp5 == 0 and arena_p5 == 0 and fe_fn_ret_str1(ctx, src,
-                        call_o, ca5 - call_o) != 0 and fe_fn_fallible(ctx, src, call_o, ca5 - call_o)
-                        == 1) {
-                        fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src,
-                            call_o, ca5 - call_o,
+                        cno5, cnl5) != 0 and fe_fn_fallible(ctx, src, cno5, cnl5) == 1) {
+                        fe_diag("selfexpr", "error[E0901]: 可失败字符串返回（`-> !str`）的调用 `", src, cno5,
+                            cnl5,
                             "`：值是两个机器字（ptr 在 rax、len 在 **r11**，edx 是错误 tag），而 `try`/`catch` 这条路径目前没有为它准备两格目标槽 —— 改成不可失败 `-> str`，或改成返回错误枚举/出参");
                         fe_diag("selfexpr", "error[E0901]: try/catch 分支拒绝（内部标记 C18496）", src, *pos,
                             1, "");
                         * err = true;
                         return c;
                     }
-                    if (memp5 == 0 and fe_fn_void(ctx, src, call_o, ca5 - call_o) == 1) {
+                    if (memp5 == 0 and fe_fn_void(ctx, src, cno5, cnl5) == 1) {
                         // 被调方返回 void（`Set!void` / `!void`）：没有值可以绑给名字 ——
                         // 参考实现 E0202「cannot bind a value of type 'void'」。
                         // 对应的合法写法是**语句形态**（`try f();` / `f() catch |e| { … };`）。
@@ -28054,7 +27988,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     }
                     if (is_try5) {
                         // --- `let NAME = try CALL(...);` ---
-                        let cret5 = fe_fn_struct_ret(ctx, src, call_o, ca5 - call_o);
+                        let cret5 = fe_fn_struct_ret(ctx, src, cno5, cnl5);
                         if (cret5 != usize_max()) {
                             // 可失败**结构体**返回：结果直接落在变量的字段槽里（sret），
                             // 指针寄存器是 r8（rdx 是错误 tag 通道）；成功路径不需要搬运值，
@@ -28108,7 +28042,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             }
                             continue;
                         }
-                        let crete5 = fe_fn_enum_ret(ctx, src, call_o, ca5 - call_o);
+                        let crete5 = fe_fn_enum_ret(ctx, src, cno5, cnl5);
                         if (crete5 != usize_max()) {
                             // 可失败**枚举**返回：值 = 打包字在 rax（高 32 = 枚举变体序号、
                             // 低 32 = 载荷），错误 tag 另走 edx —— 两个通道互不冲突。
@@ -28242,7 +28176,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                                 "fs_read_file");
                         }
                     }
-                    let isstr5 = fe_fn_ret_str1(ctx, src, call_o, ca5 - call_o) != 0 or fsread5;
+                    let isstr5 = fe_fn_ret_str1(ctx, src, cno5, cnl5) != 0 or fsread5;
                     var str5: usize = usize_max();
                     var sprev5: usize = usize_max();
                     if (isstr5) {
@@ -28254,7 +28188,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         sprev5 = *(ctx + FE_CTX_SPEND);
                         * (ctx + FE_CTX_SPEND) = str5;
                     }
-                    let cret5 = fe_fn_struct_ret(ctx, src, call_o, ca5 - call_o);
+                    let cret5 = fe_fn_struct_ret(ctx, src, cno5, cnl5);
                     var sbase5: usize = usize_max();
                     if (cret5 != usize_max()) {
                         // 可失败**结构体**返回：先给变量分配字段槽（sret 空间），
@@ -28389,7 +28323,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         }
                         continue;
                     }
-                    let cere5 = fe_fn_enum_ret(ctx, src, call_o, ca5 - call_o);
+                    let cere5 = fe_fn_enum_ret(ctx, src, cno5, cnl5);
                     if (cere5 != usize_max()) {
                         // 可失败**枚举**返回 + catch：成功 → 把 rax 的打包字拆进变量的两槽；
                         // 错误 → 把 rdx 拆成绑定 `e` 的 tag / payload 两槽，然后跑 handler 块。
@@ -28758,15 +28692,25 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     let co9 = *pos;
                     let ca9 = sx_scan_ident(src, co9);
                     let cl9 = ca9 - co9;
+                    var cno9 = co9;
+                    var cnl9 = cl9;
+                    var cm9 = ca9;
+                    ce_skip_ws(src, &mut cm9);
+                    if (cm9 < ce9 and src[cm9] == 46) {
+                        cm9 += 1;
+                        ce_skip_ws(src, &mut cm9);
+                        cno9 = cm9;
+                        cnl9 = sx_scan_ident(src, cm9) - cm9;
+                    }
                     // `fs.<fn>(…) catch |e| {…}` 作语句（M3-288）：`fs_write_file` 返回
                     // `FsError!void` ⇒ 前端**只允许**这种写法。把 `fs.` 当一等可失败调用：
                     // 形状与发射由 `fe_fs_expr` 负责，结果恒 void，错误 tag 在 edx（同一 ABI）。
                     let is_fs9 = cl9 == 2 and fe_slice_is(src, co9, 2, "fs");
-                    if (not is_fs9 and fe_fn_fallible(ctx, src, co9, cl9) == 2) {
+                    if (not is_fs9 and fe_fn_fallible(ctx, src, cno9, cnl9) == 2) {
                         *err = true; // 已知被调方不可失败：`catch` 无意义
                         return c;
                     }
-                    if (not is_fs9 and fe_fn_fallible(ctx, src, co9, cl9) == 0) {
+                    if (not is_fs9 and fe_fn_fallible(ctx, src, cno9, cnl9) == 0) {
                         fe_diag("selfexpr", "error[E0901]: 语句形态 `catch` 的被调方 `", src, co9, cl9,
                             "` 在本处**尚未登记**（前向引用）：可失败性未知，--cc=self 不靠猜生成错误通道（猜「不可失败」会把残留 edx 当错误 tag，猜「可失败」会把真错误吞掉）；请把被调方的声明提前到调用之前");
                         * err = true;
@@ -28775,7 +28719,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // 被调方返回 void？void → handler 可以是纯语句序列；非 void → 必须收尾
                     var vd9: usize = 1; // `fs.*` 恒 void（`fs_write_file` 是 `FsError!void`）
                     if (not is_fs9) {
-                        vd9 = fe_fn_void(ctx, src, co9, cl9);
+                        vd9 = fe_fn_void(ctx, src, cno9, cnl9);
                     }
                     // 槽：结果槽（被丢弃，尾表达式写这里）+ 绑定 e 的 tag/payload 两槽
                     // 结果槽 + 绑定槽（tag）+ 载荷槽 + `str` 载荷的 len 槽
@@ -34425,6 +34369,8 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         kind = 7;
     } else if (fe_ident_is(src, cno, cnl, "zrt_thread_id")) {
         kind = 8;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_chan_op")) {
+        kind = 9;
     } else {
         fe_diag("selfexpr", "error[E0901]: 未实现的 `zrt_` 内建 `", src, cno, cnl,
             "`：--cc=self 的并发固定面只有 zrt_atomic_i32_{add,sub,load,store,xchg,cas}、zrt_check_cancelled、zrt_thread_id");
@@ -34439,8 +34385,10 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         want = 1;
     } else if (kind == 6) {
         want = 3;
+    } else if (kind == 9) {
+        want = 4;
     }
-    let abase = cg_slot_take(ctx, 3);
+    let abase = cg_slot_take(ctx, 4);
     if (abase == usize_max()) {
         *err = true; // cg_slot_take 已具名
         return c;
@@ -34452,9 +34400,9 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
             *pos += 1;
             break;
         }
-        if (nargs >= 3) {
-            fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参超过 3 个", src, 0, 0,
-                "：这批内建（原子 add/sub/load/store/xchg/cas 与取消点/线程 id）最多接收 3 个实参（指针 / 值 1 / 值 2）");
+        if (nargs >= 4) {
+            fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参超过 4 个", src, 0, 0,
+                "：这批内建（原子 add/sub/load/store/xchg/cas 与取消点/线程 id/通道 op）最多接收 4 个实参");
             * err = true;
             return c;
         }
@@ -34502,7 +34450,7 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
     }
     if (nargs != want) {
         fe_diag("selfexpr", "error[E0901]: `zrt_` 内建调用的实参个数不符", src, 0, 0,
-            "：原子 add/sub/store/xchg 各收 2 个（指针 + 值）、load 收 1 个（指针）、cas 收 3 个（指针 + expected + desired）、取消点与线程 id 不收实参");
+            "：原子 add/sub/store/xchg 各收 2 个（指针 + 值）、load 收 1 个（指针）、cas 收 3 个（指针 + expected + desired）、取消点与线程 id 不收实参、通道 op 收 4 个");
         * err = true;
         return c;
     }
@@ -34602,14 +34550,353 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         * (code + (c + 1)) = 0x8b;
         * (code + (c + 2)) = 0x07;
         c += 3;
-    } else {
+    } else if (kind == 8) {
         // thread_id：SYS_gettid(186) —— 我们的"线程"是 CLONE_VM 的 SIGCHLD 子进程，
         // gettid 返回它自己的 tid（= 它的 pid），主线程返回主 pid，两者都非零。
         *(code + c) = 0xb8; // mov eax,186
         put32le(code, c + 1, 186);
         c += 5;
         c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    } else {
+        // 通道 op：所有 syscall 直连/lock RMW 的机器码在 fe_chan_op（唯一发射点）。
+        c = fe_chan_op(code, c, ctx, abase, err);
+        if (*err) {
+            return c;
+        }
     }
+    if (not cg_slot_mark(ctx, abase)) {
+        *err = true;
+        return c;
+    }
+    return c;
+}
+
+/// ---------------------------------------------------------------------------
+/// **有界通道 op 的机器码发射（M3-288 通道切片本轮）**
+///
+/// `zrt_chan_op(op,h,a,b,c)` 是通道固定面的**唯一机器码入口**；Z 侧 std.channel shim
+/// 只把阻塞等待（自旋 + `sched_yield` + `zrt_check_cancelled`）写在源码里，这里的 op
+/// 全部是非阻塞原语：
+///   0 new(cap) → 句柄/0；1 try_send(h,v)；2 try_recv(h,&out)；3 close(h)；
+///   4 len(h)；5 capacity(h)；6 free(h)；7 select_try(ha,hb)；
+///   8 yield()（syscall 24，供 shim 的阻塞自旋）。
+/// 缓冲用 `mmap`（无 libc）；布局：count/head/tail/cap/closed/map_len 七个 qword 头 +
+/// cap 个 8 字节值槽。错误码：0 成功、1 would_block、2 closed、4 invalid。
+/// **边界（如实）**：值槽按整机器字（64 位）存取，只支持 ≤64 位标量 T；元素字节宽度
+/// 通道、struct/str 消息不在本轮固定面里，用到时按普通形态具名拒绝。
+/// ---------------------------------------------------------------------------
+fn fe_chan_op(code: *mut u8, c0: usize, ctx: *mut usize, abase: usize, err: *mut bool) -> usize {
+    var c = c0;
+    // 顶层派发：rax = op，逐个 je 到具体块；未知 op → eax=4（shim 映射 error.invalid）。
+    c = cg_ld_rax(code, c, abase); // mov rax,[op]
+    var j0 = usize_max();
+    var j1 = usize_max();
+    var j2 = usize_max();
+    var j3 = usize_max();
+    var j4 = usize_max();
+    var j5 = usize_max();
+    var j6 = usize_max();
+    var j7 = usize_max();
+    var j8 = usize_max();
+    var op: u32 = 0;
+    while (op < 9) {
+        c = cg_b2(code, c, 0x48, 0x3d); // cmp rax,imm32
+        put32le(code, c, op);
+        c += 4;
+        let j = c;
+        c = cg_jcc(code, c, 0x84); // je
+        if (op == 0) {
+            j0 = j + 2;
+        } else if (op == 1) {
+            j1 = j + 2;
+        } else if (op == 2) {
+            j2 = j + 2;
+        } else if (op == 3) {
+            j3 = j + 2;
+        } else if (op == 4) {
+            j4 = j + 2;
+        } else if (op == 5) {
+            j5 = j + 2;
+        } else if (op == 6) {
+            j6 = j + 2;
+        } else if (op == 7) {
+            j7 = j + 2;
+        } else {
+            j8 = j + 2;
+        }
+        op += 1;
+    }
+    c = cg_bool_imm(code, c, 4); // mov eax,4（invalid）
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jfbad = c + 1;
+    c += 5;
+    // ---- 0: new(cap) ----
+    let op0 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 1); // mov rsi,[cap]
+    c = cg_b3(code, c, 0x48, 0x89, 0xf0); // mov rax,rsi
+    c = cg_b4(code, c, 0x48, 0xc1, 0xe0, 3); // shl rax,3
+    c = cg_b2(code, c, 0x48, 0x05); // add rax,64
+    put32le(code, c, 64);
+    c += 4;
+    c = cg_b3(code, c, 0x48, 0x89, 0xc6); // mov rsi,rax（map_len）
+    c = cg_b3(code, c, 0x48, 0x31, 0xff); // xor edi,edi
+    * (code + c) = 0xba; // mov edx,3
+    put32le(code, c + 1, 3);
+    c += 5;
+    * (code + c) = 0x41; // mov r10d,0x22
+    * (code + (c + 1)) = 0xba;
+    put32le(code, c + 2, 0x22);
+    c += 6;
+    * (code + c) = 0x49; // mov r8,-1
+    * (code + (c + 1)) = 0xc7;
+    * (code + (c + 2)) = 0xc0;
+    put32le(code, c + 3, 0xffffffff);
+    c += 7;
+    c = cg_b3(code, c, 0x45, 0x31, 0xc9); // xor r9d,r9d
+    * (code + c) = 0xb8; // mov eax,9（SYS_mmap）
+    put32le(code, c + 1, 9);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    c = cg_b2(code, c, 0x48, 0x3d); // cmp rax,-4096
+    put32le(code, c, 0xfffff000);
+    c += 4;
+    let jnewfail = c + 2;
+    c = cg_jcc(code, c, 0x87); // ja mmap 失败
+    c = cg_b4(code, c, 0x48, 0x89, 0x70, 40); // mov [rax+40],rsi（map_len）
+    c = cg_fslot(code, c, 0x48, 0x8b, 1, abase + 1); // mov rcx,[cap]
+    c = cg_b4(code, c, 0x48, 0x89, 0x48, 24); // mov [rax+24],rcx（cap）
+    * (code + c) = 0xe9; // jmp done
+    put32le(code, c + 1, 0);
+    let newjmp = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jnewfail, c);
+    c = cg_bool_imm(code, c, 0); // mmap 失败 → 句柄 0
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf0 = c + 1;
+    c += 5;
+    // ---- 1: try_send(h,v) ----
+    let op1 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 2); // mov rsi,[v]
+    c = cg_b4(code, c, 0x48, 0x83, 0x7f, 32); // cmp qword [rdi+32],0
+    * (code + c) = 0;
+    c += 1;
+    let jc1 = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne closed
+    c = cg_b3(code, c, 0x48, 0x8b, 0x07); // mov rax,[rdi]（count）
+    c = cg_b4(code, c, 0x48, 0x3b, 0x47, 24); // cmp rax,[rdi+24]（cap）
+    let jw1 = c + 2;
+    c = cg_jcc(code, c, 0x83); // jae would_block
+    c = cg_b4(code, c, 0x48, 0x8b, 0x47, 16); // mov rax,[rdi+16]（tail）
+    c = cg_b4(code, c, 0x48, 0xc1, 0xe0, 3); // shl rax,3
+    c = cg_b4(code, c, 0x48, 0x8d, 0x14, 0x07); // lea rdx,[rdi+rax]
+    c = cg_b4(code, c, 0x48, 0x89, 0x72, 48); // mov [rdx+48],rsi
+    c = cg_b4(code, c, 0x48, 0x8b, 0x4f, 16); // mov rcx,[rdi+16]
+    c = cg_b3(code, c, 0x48, 0xff, 0xc1); // inc rcx
+    c = cg_b4(code, c, 0x48, 0x3b, 0x4f, 24); // cmp rcx,[rdi+24]
+    let jw2 = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne 不回绕
+    c = cg_b2(code, c, 0x31, 0xc9); // xor ecx,ecx
+    cg_patch_rel32(code, jw2, c);
+    c = cg_b4(code, c, 0x48, 0x89, 0x4f, 16); // mov [rdi+16],rcx
+    c = cg_b4(code, c, 0xf0, 0x48, 0xff, 0x07); // lock inc qword [rdi]
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s1jmp = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jc1, c);
+    c = cg_bool_imm(code, c, 2); // closed
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s1jmp2 = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jw1, c);
+    c = cg_bool_imm(code, c, 1); // would_block
+    let s1end = c;
+    cg_patch_rel32(code, s1jmp, s1end);
+    cg_patch_rel32(code, s1jmp2, s1end);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf1 = c + 1;
+    c += 5;
+    // ---- 2: try_recv(h,&out) ----
+    let op2 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 2); // mov rsi,[out]
+    c = cg_b3(code, c, 0x48, 0x8b, 0x07); // mov rax,[rdi]（count）
+    c = cg_test_rax(code, c);
+    let je2 = c + 2;
+    c = cg_jcc(code, c, 0x84); // je 空
+    c = cg_b4(code, c, 0x48, 0x8b, 0x4f, 8); // mov rcx,[rdi+8]（head）
+    c = cg_b4(code, c, 0x48, 0xc1, 0xe1, 3); // shl rcx,3
+    c = cg_b4(code, c, 0x48, 0x8d, 0x14, 0x0f); // lea rdx,[rdi+rcx]
+    c = cg_b4(code, c, 0x48, 0x8b, 0x42, 48); // mov rax,[rdx+48]
+    c = cg_b3(code, c, 0x48, 0x89, 0x06); // mov [rsi],rax
+    c = cg_b4(code, c, 0x48, 0x8b, 0x4f, 8); // mov rcx,[rdi+8]
+    c = cg_b3(code, c, 0x48, 0xff, 0xc1); // inc rcx
+    c = cg_b4(code, c, 0x48, 0x3b, 0x4f, 24); // cmp rcx,[rdi+24]
+    let jw3 = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne 不回绕
+    c = cg_b2(code, c, 0x31, 0xc9); // xor ecx,ecx
+    cg_patch_rel32(code, jw3, c);
+    c = cg_b4(code, c, 0x48, 0x89, 0x4f, 8); // mov [rdi+8],rcx
+    c = cg_b4(code, c, 0xf0, 0x48, 0xff, 0x0f); // lock dec qword [rdi]
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s2jmp = c + 1;
+    c += 5;
+    cg_patch_rel32(code, je2, c);
+    c = cg_b4(code, c, 0x48, 0x83, 0x7f, 32); // cmp qword [rdi+32],0
+    * (code + c) = 0;
+    c += 1;
+    let jc2 = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne closed
+    c = cg_bool_imm(code, c, 1); // would_block
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s2jmp2 = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jc2, c);
+    c = cg_bool_imm(code, c, 2); // closed
+    let s2end = c;
+    cg_patch_rel32(code, s2jmp, s2end);
+    cg_patch_rel32(code, s2jmp2, s2end);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf2 = c + 1;
+    c += 5;
+    // ---- 3: close(h) ----
+    let op3 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_b4(code, c, 0x48, 0xc7, 0x47, 32); // mov qword [rdi+32],1
+    put32le(code, c, 1);
+    c += 4;
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf3 = c + 1;
+    c += 5;
+    // ---- 4: len(h) ----
+    let op4 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_b3(code, c, 0x48, 0x8b, 0x07); // mov rax,[rdi]
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf4 = c + 1;
+    c += 5;
+    // ---- 5: capacity(h) ----
+    let op5 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_b4(code, c, 0x48, 0x8b, 0x47, 24); // mov rax,[rdi+24]
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf5 = c + 1;
+    c += 5;
+    // ---- 6: free(h) ----
+    let op6 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[h]
+    c = cg_b4(code, c, 0x48, 0x8b, 0x77, 40); // mov rsi,[rdi+40]（map_len）
+    * (code + c) = 0xb8; // mov eax,11（SYS_munmap）
+    put32le(code, c + 1, 11);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf6 = c + 1;
+    c += 5;
+    // ---- 7: select_try(ha,hb)：0=a 有数据、1=b 有数据、3=都不可读 ----
+    let op7 = c;
+    c = cg_fslot(code, c, 0x48, 0x8b, 7, abase + 1); // mov rdi,[ha]
+    c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 2); // mov rsi,[hb]
+    c = cg_b3(code, c, 0x48, 0x8b, 0x07); // mov rax,[rdi]
+    c = cg_test_rax(code, c);
+    let j0s = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne → 0
+    c = cg_b3(code, c, 0x48, 0x8b, 0x06); // mov rax,[rsi]
+    c = cg_test_rax(code, c);
+    let j1s = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne → 1
+    c = cg_b4(code, c, 0x48, 0x8b, 0x47, 32); // mov rax,[rdi+32]
+    c = cg_test_rax(code, c);
+    let jws = c + 2;
+    c = cg_jcc(code, c, 0x84); // je a 未关闭 → would_block（b 未知）
+    c = cg_b4(code, c, 0x48, 0x8b, 0x46, 32); // mov rax,[rsi+32]
+    c = cg_test_rax(code, c);
+    let jcs = c + 2;
+    c = cg_jcc(code, c, 0x85); // jne b 也关闭 → 2
+    c = cg_bool_imm(code, c, 3); // would_block
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s7jmp = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jcs, c);
+    c = cg_bool_imm(code, c, 2); // closed
+    * (code + c) = 0xe9;
+    put32le(code, c + 1, 0);
+    let s7jmp2 = c + 1;
+    c += 5;
+    cg_patch_rel32(code, jws, c);
+    c = cg_bool_imm(code, c, 3);
+    let s7r0 = c;
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf7a = c + 1;
+    c += 5;
+    let s7r1 = c;
+    c = cg_bool_imm(code, c, 1);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf7b = c + 1;
+    c += 5;
+    let s7end = c;
+    cg_patch_rel32(code, s7jmp, s7end);
+    cg_patch_rel32(code, s7jmp2, s7end);
+    cg_patch_rel32(code, j0s, s7r0);
+    cg_patch_rel32(code, j1s, s7r1);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf7 = c + 1;
+    c += 5;
+    // ---- 8: yield() ----
+    let op8 = c;
+    * (code + c) = 0xb8; // mov eax,24（SYS_sched_yield）
+    put32le(code, c + 1, 24);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    c = cg_bool_imm(code, c, 0);
+    * (code + c) = 0xe9; // jmp 公共出口
+    put32le(code, c + 1, 0);
+    let jf8 = c + 1;
+    c += 5;
+    let final_end = c;
+    cg_patch_rel32(code, jfbad, final_end);
+    cg_patch_rel32(code, newjmp, final_end);
+    cg_patch_rel32(code, jf0, final_end);
+    cg_patch_rel32(code, jf1, final_end);
+    cg_patch_rel32(code, jf2, final_end);
+    cg_patch_rel32(code, jf3, final_end);
+    cg_patch_rel32(code, jf4, final_end);
+    cg_patch_rel32(code, jf5, final_end);
+    cg_patch_rel32(code, jf6, final_end);
+    cg_patch_rel32(code, jf7, final_end);
+    cg_patch_rel32(code, jf7a, final_end);
+    cg_patch_rel32(code, jf7b, final_end);
+    cg_patch_rel32(code, jf8, final_end);
+    cg_patch_rel32(code, j0, op0);
+    cg_patch_rel32(code, j1, op1);
+    cg_patch_rel32(code, j2, op2);
+    cg_patch_rel32(code, j3, op3);
+    cg_patch_rel32(code, j4, op4);
+    cg_patch_rel32(code, j5, op5);
+    cg_patch_rel32(code, j6, op6);
+    cg_patch_rel32(code, j7, op7);
+    cg_patch_rel32(code, j8, op8);
     if (not cg_slot_mark(ctx, abase)) {
         *err = true;
         return c;
@@ -36669,6 +36956,25 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         lsi = fe_ctx_find_struct(ctx, src, lvo, lvl);
                         if (lsi != usize_max()) {
                             lend = fe_skip_pair(src, lvq, 123, 125);
+                        }
+                    } else if (lvq < @len(src) and src[lvq] == 46) {
+                        // 返回结构体的**方法调用**（`take(ch.dup())`）：按 `.` 后的方法名查 sret 形态。
+                        lvq += 1;
+                        ce_skip_ws(src, &mut lvq);
+                        let lmo = lvq;
+                        let lma = sx_scan_ident(src, lvq);
+                        lvq = lma;
+                        ce_skip_ws(src, &mut lvq);
+                        if (lma > lmo and lvq < @len(src) and src[lvq] == 40) {
+                            lend = fe_call_end(src, lvo);
+                            if (lend != usize_max()) {
+                                let lsr = fe_fn_ret_struct1(ctx, src, lmo, lma - lmo);
+                                if (lsr != 0) {
+                                    lsi = lsr - 1;
+                                } else {
+                                    lend = usize_max();
+                                }
+                            }
                         }
                     } else if (lvq < @len(src) and src[lvq] == 40) {
                         lend = fe_call_end(src, lvo);
@@ -39260,8 +39566,37 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
-            if (std_sort == 0 and ((nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) or (nlen
-                == 11 and fe_slice_is(src, no, 11, "std.channel")))) {
+            // **并发/通道模块（M3-288 通道切片本轮）**：`std.sync` / `std.concurrency` /
+            // `std.channel` 都是**固定面 shim 注入**。sync/concurrency 见下方；channel 的
+            // 真实源码是 `pub class Channel<T>` + `extern zrt_chan_*`（本后端没有 class、
+            // 也没有 C 运行时），合并必拒。注入的 shim 只含本轮能**真编译**的部分：
+            // `Channel<T>`（generic struct + 方法）、`channel_new`、`select2_recv`。方法体
+            // 调 `zrt_chan_op` 内建；阻塞等待 = **源码自旋 + `sched_yield` + 取消点**。
+            // 没注入的名字/形态仍然不存在或具名拒绝，绝不静默。
+            if (std_sort == 0 and nlen == 11 and fe_slice_is(src, no, 11, "std.channel")) {
+                if (imn < FE_MAX_IMPORTS) {
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                let shim_x: str = "error ChannelError {\n    closed\n    cancelled\n    would_block\n    invalid\n}\n\npub struct Channel<T> {\n    handle: i64\n    cap: usize\n\n    fn send(self: &Channel<T>, v: T) -> !void {\n        var code: i64 = 0;\n        while (true) {\n            code = zrt_chan_op(1, self.handle, v as i64, 0);\n            if (code == 0) {\n                return;\n            }\n            if (code == 2) {\n                return error.closed;\n            }\n            if (code != 1) {\n                return error.invalid;\n            }\n            if (zrt_check_cancelled() != 0) {\n                return error.cancelled;\n            }\n            code = zrt_chan_op(8, 0, 0, 0);\n        }\n    }\n\n    fn recv(self: &Channel<T>) -> !T {\n        var out: i64 = 0;\n        var code: i64 = 0;\n        while (true) {\n            code = zrt_chan_op(2, self.handle, &out, 0);\n            if (code == 0) {\n                return out as T;\n            }\n            if (code == 2) {\n                return error.closed;\n            }\n            if (code != 1) {\n                return error.invalid;\n            }\n            if (zrt_check_cancelled() != 0) {\n                return error.cancelled;\n            }\n            code = zrt_chan_op(8, 0, 0, 0);\n        }\n    }\n\n    fn try_send(self: &Channel<T>, v: T) -> !void {\n        let code = zrt_chan_op(1, self.handle, v as i64, 0);\n        if (code == 0) {\n            return;\n        }\n        if (code == 1) {\n            return error.would_block;\n        }\n        if (code == 2) {\n            return error.closed;\n        }\n        return error.invalid;\n    }\n\n    fn close(self: &Channel<T>) -> void {\n        let code = zrt_chan_op(3, self.handle, 0, 0);\n        if (code != 0) {\n            return;\n        }\n    }\n\n    fn len(self: &Channel<T>) -> usize {\n        return zrt_chan_op(4, self.handle, 0, 0) as usize;\n    }\n\n    fn capacity(self: &Channel<T>) -> usize {\n        return zrt_chan_op(5, self.handle, 0, 0) as usize;\n    }\n\n    fn dup(self: &Channel<T>) -> Channel<T> {\n        return Channel<T> { handle: self.handle, cap: self.cap };\n    }\n\n    fn free(self: &mut Channel<T>) -> void {\n        if (self.handle != 0) {\n            let code = zrt_chan_op(6, self.handle, 0, 0);\n            if (code == 0) {\n                self.handle = 0;\n            }\n        }\n    }\n}\n\npub fn channel_new<T>(cap: usize) -> !Channel<T> {\n    let h = zrt_chan_op(0, cap, 0, 0);\n    if (h == 0) {\n        return error.invalid;\n    }\n    return Channel<T> { handle: h, cap: cap };\n}\n\npub fn select2_recv<T>(a: &Channel<T>, b: &Channel<T>) -> !usize {\n    var code: i64 = 0;\n    while (true) {\n        code = zrt_chan_op(7, a.handle, b.handle, 0);\n        if (code == 0) {\n            return 0;\n        }\n        if (code == 1) {\n            return 1;\n        }\n        if (code == 2) {\n            return error.closed;\n        }\n        if (code != 3) {\n            return error.invalid;\n        }\n        if (zrt_check_cancelled() != 0) {\n            return error.cancelled;\n        }\n        code = zrt_chan_op(8, 0, 0, 0);\n    }\n}\n";
+                if (tot + @len(shim_x) + 1 > FE_MAX_SRC) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: merged source exceeds FE_MAX_SRC while injecting the std.channel shim",
+                        src, 0, 0, "");
+                    * ok = false;
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
+                    return "";
+                }
+                tot = fe_pb_push(buf, tot, shim_x, 0, @len(shim_x));
+                * (buf + tot) = 10;
+                tot += 1;
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
+            if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
                     imlen[imn] = nlen - 4;
@@ -41936,7 +42271,10 @@ fn fe_mono_ret_typeapp(src: str, o: usize, l: usize) -> bool {
 /// 只接受"整段就是一次类型应用"（`Box<T>` / `Pair<i32, T>`）—— `?Box<T>` / `&Box<T>` 这类
 /// 前后缀复合形态仍然具名拒绝（那要走可空/引用通道，不是按值结构体返回）。
 fn fe_mono_agg_ret_ok(src: str, t: *mut usize, o: usize, e: usize, o0: usize) -> bool {
-    if (o != o0 or e <= o) {
+    if (e <= o) {
+        return false;
+    }
+    if (o != o0 and not (o0 < o and src[o0] == 33 and o == fe_mono_skip(src, o0 + 1))) {
         return false;
     }
     return fe_mono_ret_typeapp(src, o, e - o);
@@ -42648,7 +42986,13 @@ fn fe_mono_inst_ret_agg(src: str, t: *mut usize, g: usize, k: usize) -> usize {
     let r0 = fe_mono_ret_tparam_agg(src, t, *(t + FE_MO_GR_O + g), rl);
     var r = r0;
     if (r0 == usize_max()) {
-        r = fe_mono_agg_from_type(src, t, *(t + FE_MO_GR_O + g), rl, 0);
+        var ro = *(t + FE_MO_GR_O + g);
+        var rlen = rl;
+        if (src[ro] == 33) {
+            ro = fe_mono_skip(src, ro + 1);
+            rlen = rl - (ro - *(t + FE_MO_GR_O + g));
+        }
+        r = fe_mono_agg_from_type(src, t, ro, rlen, 0);
     }
     fe_mono_env_swap_out(t, (&mut sv[0]) as *mut usize);
     return r;
@@ -42928,13 +43272,17 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
             var rp = fe_mono_skip(src, pe);
             if (rp + 1 < n and src[rp] == 45 and src[rp + 1] == 62) {
                 let to0 = fe_mono_skip(src, rp + 2);
-                var toe = sx_scan_ident(src, to0);
-                if (toe <= to0) {
+                var tok0 = to0;
+                if (tok0 < n and src[tok0] == 33) {
+                    tok0 = fe_mono_skip(src, tok0 + 1);
+                }
+                var toe = sx_scan_ident(src, tok0);
+                if (toe <= tok0) {
                     fe_mono_fail(src, t, rp, 2,
-                        "：方法的返回类型形态（只认 `-> 类型参数` / `-> 标量` / `-> 聚合实例名` / 无返回类型）");
+                        "：方法的返回类型形态（只认 `-> 类型参数` / `-> 标量` / `-> 聚合实例名` / `-> !T` / 无返回类型）");
                     return;
                 }
-                if (fe_mono_agg_by_name(src, t, to0, toe - to0) != usize_max()) {
+                if (fe_mono_agg_by_name(src, t, tok0, toe - tok0) != usize_max()) {
                     // **泛型聚合实例**作返回类型（`-> Pair<B, A>`，参数可以换位）：整段类型
                     // 文本在实例里由 `fe_mono_emit` 换成实例名，这里只校验形状 + 记片段
                     // （`return expr;` 的期望类型靠 MT_RO/MT_RL）。
@@ -42951,8 +43299,8 @@ fn fe_mono_agg_body(src: str, t: *mut usize, g: usize) -> void {
                     }
                     toe = te3;
                 } else {
-                    let rt = fe_mono_ftype(src, t, g, to0, toe);
-                    if (rt == 0 and not fe_is_void_name(src, to0, toe - to0)) {
+                    let rt = fe_mono_ftype(src, t, g, tok0, toe);
+                    if (rt == 0 and not fe_is_void_name(src, tok0, toe - tok0)) {
                         fe_mono_fail(src, t, to0, toe - to0,
                             "：方法的返回类型只能是类型参数、标量、`str`、或泛型聚合实例（阶段 2）；切片 / 数组 / 非泛型聚合 返回值属于阶段 3");
                         return;
@@ -43604,6 +43952,22 @@ fn fe_mono_expr_agg(src: str, t: *mut usize, at: usize, from: usize, to: usize, 
     }
     while (ae > ao and fe_is_space_byte(src[ae - 1])) {
         ae -= 1;
+    }
+    if (ae <= ao) {
+        return usize_max();
+    }
+    // 可失败调用接 `catch |err| { … }`：表达式类型由 catch 之前的调用决定。
+    // 例如 `var ch = channel_new<i32>(2) catch |err| { return; }; ch.send(...)`。
+    var cp = ao;
+    while (cp < ae) {
+        if (fe_kw_word(src, cp, "catch")) {
+            ae = cp;
+            while (ae > ao and fe_is_space_byte(src[ae - 1])) {
+                ae -= 1;
+            }
+            break;
+        }
+        cp += 1;
     }
     if (ae <= ao) {
         return usize_max();

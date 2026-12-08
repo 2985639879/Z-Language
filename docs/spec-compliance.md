@@ -16405,3 +16405,65 @@ thread_ok=true     // thread_id() = gettid(186) 非零
 
 B 档最后一个：`channels.z`（216 行：channel send/recv ⇒ `clone` + `futex` 阻塞）
 C 档：密码学 7 个（2325 行）
+
+## 附 683：M3-309（2026-12-09）— **有界阻塞 channel**；**第 10 个用例解锁**（`channels`），9/16 → **10/16**，**B 档完成**
+
+### 一、能力（`tests/cases/channels.z` 全部 16 行两通道逐字节一致）
+
+```
+sum=3            // cap=2 背压：send 满自旋 yield → recv 腾位解阻塞（真阻塞 ✓）
+try_ok=true / would_block=true / len_after_fill=2 / capacity=2
+recv_first=10 / try_after_recv=true
+closed_send=true / recv_values=10,20 / closed_recv=true
+select_both=0 / select_b=1 / select_values=1,2     // select2 显式优先级
+caught=boom / cancelled=true / thread_ok=true
+```
+
+### 二、实现要点
+
+- **`zrt_chan_op` 内建**：缓冲是 `mmap` 分配的**有界环形队列**（`count/head/tail/cap/closed/map_len` 头 + 值槽）；
+  push/pop 用 `lock inc/dec`；`sched_yield`（syscall 24）等待 ✓
+- **阻塞 + 取消**：`send` 满 / `recv` 空 → 自旋 `sched_yield` + `check_cancelled`（**r15 取消格** ✓）
+  ⇒ scope 返回 error 时**阻塞者被解开并 join** ✓（不是死等 ✗）
+- **close 语义**：`closed` 标志；close 后 send ⇒ `error.closed`；recv 排空后 ⇒ `error.closed` ✓
+- **select2_recv**：按优先级先查 a 再查 b ✓
+- **必要的前端缺口**：泛型方法/自由 fn 支持 `-> !T`、`-> !Aggregate<T>`；可失败方法 `recv.m(...) catch` 查可失败性；
+  返回结构体的方法调用（`ch.dup()`）可物化为实参 ✓
+- **声明表预算**：删除未使用的 `fe128` 包装腾位（1023/1024 项 ✓）
+
+### 三、验收
+
+| 项 | 结果 |
+|---|---|
+| `channels.z` 16 行 | **逐字节一致** ✅（我独立 cmp）|
+| **自举三阶段定点** | **s2 = s3 = 2242473 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **383 passed / 0 failed**（`FAIL` 计数 = 0；**干净独占环境**）✅ |
+| **四份对抗探针** | closedform 424 / opt 362 / width 419 / ctrl 303 **全 PASS** ✅ |
+| **差分** | **identical 177 / differs 0 / refused 7 / unnamed 0** ✅（8 → **7**）|
+| `calc.z` / fmt / docs / fib | 未改 / OK(420) / PASS / PASS(22) ✅ |
+
+### 四、**本轮最大的教训：并发污染（我已三次踩）**
+
+第一次门禁报 **310 passed / 74 failed**，含 `differs 1 / 3 / 27`（静默错值 ✗✗）
+⇒ **独占干净环境重跑**：**383 passed / 0 failed** ✓ 四份探针全 PASS ✓
+⇒ **那 74 个失败 + 错值全是"多个门禁/探针并发跑、共用 `.tmp`、相互覆盖 zself 二进制"造成的假象** ✗
+
+> **硬规矩（再次写进文档）**：**门禁与四份探针必须独占、串行、私有 TMPDIR** ✓
+> **任何一次"红"先排除并发污染**（看 `ps aux|grep run.sh` 是否有别的实例）✓
+> 判据要**可复现**：同一源码连续两次同环境，红才可信 ✓
+
+### 五、已知边界（如实）
+
+- channel 值槽按**整机器字**存取：`T` 限 **≤64 位标量**；`str`/struct 消息不在固定面 ✗
+- `try_recv` 未注入（generic 聚合方法预算 8 已满）⇒ 用到时具名拒绝 ✗
+- **单生产者/单消费者**背压已验证；**多生产者**语义不在验收面 ✗
+
+### 六、计数
+
+**16 个 refused：9/16 → 10/16** ✓ **差分 refused：8 → 7** ✓ **B 档（并发）完成** ✓
+
+### 七、剩余 6 个 = **C 档密码学**（2325 行）
+
+5 个 TLS（`tls13_key_schedule`/`tls13_keyschedule`/`tls_aead_chacha20`/`tls_aes_gcm`）+ `x25519_dh` + `x509_parse`
+⇒ 需要密码学/大整数在自举通道全实现 ✗ 这是最后一块、也是最大的一块
