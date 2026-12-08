@@ -3358,6 +3358,12 @@ const FE_MAX_FNS: usize = 1024;
 /// 调用点表容量（**整份源码**共用一张）。自举实测：`std/selfexpr.z` ≈6201 个调用点，
 /// 所以 64 远远不够 —— M3-288 提到 8192，并把三张调用点数组从**帧**搬到**堆**。
 const FE_MAX_CALLS: usize = 16384;
+/// `spawn` 的**前向目标**重定位哨兵是 `1 << 24`：spawn 目标可以定义在调用点之后，
+/// 而函数表按源码顺序边发射边登记。复用调用点表（site/target-name）把目标名记到回填
+/// 阶段。哨兵加在 `call_site` 上以区分普通 `call`：普通调用回填 `call rel32`
+/// （site+5 公式），spawn 回填 `lea rdi,[rip+disp32]`（site+4 公式）。
+/// **刻意不设顶层 const**：本文件的声明级 dump 表按 FE 1024 上限自检，必须控制在
+/// 正好装得下的预算内。
 /// 每个函数的符号（形参 + 局部变量名）上限。这是**符号表**容量，与槽寻址无关：
 /// 槽寻址已全部改成 disp32（见 FE_MAX_SLOTS = 240 = 240 个槽），所以"占多少槽"
 /// 不再是瓶颈；但 ctx 的 per-符号池（VKIND/VBASE/ARR/U8SL/ELEM）与名字数组
@@ -3999,7 +4005,15 @@ fn fe_refuse_unsupported(src: str) -> bool {
 /// `selfhost/calc.z` 在读源码后立刻调用它，命中就 `return 2` —— 这样诊断只有一条，
 /// 不会被 calc 的兜底 `calc: bad expression` 混进来（那是"未具名拒绝"，正是我们要消灭的）。
 pub fn refuse_unsupported_shape(src: str) -> bool {
-    return fe_refuse_unsupported(src);
+    // `shared class NAME` 已有与编译入口完全相同的结构体脱糖；公开预扫描也必须先走
+    // 这一步，否则 calc 会在到达编译入口之前把已支持形态拒之门外。其它 `shared` /
+    // 独立 `class` 仍由原预扫描具名拒绝；scope/spawn 不在这里做任何全局放行。
+    var sc_ok: bool = true;
+    let normalized = fe_desugar_shared_class(src, &mut sc_ok);
+    if (not sc_ok) {
+        return true;
+    }
+    return fe_refuse_unsupported(normalized);
 }
 
 /// 命中关键字的长度（诊断里高亮那一段用）。
@@ -4401,8 +4415,15 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     // 顺序是有讲究的：单态化**必须**在 `fe_refuse_unsupported` 之前 —— 那条预扫描会把
     // `fn name<T>(…)` 当成"不支持的语言构造"直接拒绝。
     var mono_ok: bool = true;
-    let src1 = fe_monomorphize(src0, &mut mono_ok);
+    let src1m = fe_monomorphize(src0, &mut mono_ok);
     if (not mono_ok) {
+        return 0;
+    }
+    // **`shared class` 按结构体处理**（M3-307）：文本改写 `shared class` → `struct`，
+    // 之后的字段登记/构造字面量/字段读写/方法脱糖全部原样复用（见该函数的说明）。
+    var sc_ok: bool = true;
+    let src1 = fe_desugar_shared_class(src1m, &mut sc_ok);
+    if (not sc_ok) {
         return 0;
     }
     if (fe_refuse_unsupported(src1)) {
@@ -4537,7 +4558,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
-        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SIZE != FE_CTX_DYNS + FE_MAX_SYMS) {
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
+        FE_CTX_SCOPE_D + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4582,7 +4604,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
-        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SIZE != FE_CTX_DYNS + FE_MAX_SYMS) {
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
+        FE_CTX_SCOPE_D + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5876,6 +5899,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         c += 7;
         // 形参入槽：标量直接 spill；结构体形参寄存器里是地址，按 [reg-8k] 拷进本地槽
         * (ctx + FE_CTX_SLOT) = 0;
+        * (ctx + FE_CTX_SCOPE_D) = 0; // scope 深度是编译期状态，每个函数重新起算
         var pidx: usize = 0;
         // 形参 → 实参寄存器用**运行中的寄存器序号** preg，而不是形参下标 pidx：
         // 切片形参占两个寄存器（ptr,len），所以它后面的形参必须整体后移一格。
@@ -6644,7 +6668,16 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     }
     var ci: usize = 0;
     while (ci < ncall) {
-        let site = *(call_site as *mut usize + ci);
+        let raw_site = *(call_site as *mut usize + ci);
+        // 站点是代码偏移（FE_CODE_BUF = 8MiB），16MiB 哨兵既不与普通调用重叠，
+        // 也保持 32 位立即数。用显式语句而不是 `let x = if …`：自举后端对前者
+        // 的代码生成路径更窄、更成熟，避免 stage2 自己编自己时踩到表达式形态。
+        var is_spawn: usize = 0;
+        var site: usize = raw_site;
+        if (raw_site >= 16777216) {
+            is_spawn = 1;
+            site = raw_site - 16777216;
+        }
         let to = *(call_to_off as *mut usize + ci);
         let tl = *(call_to_len as *mut usize + ci);
         var tgt: usize = usize_max();
@@ -6662,10 +6695,21 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 找不到被调方时整个编译只剩兜底诊断（`calc: no output produced`），
             // driver 还会退到 `compile_struct_exit` 吐出一条**误导性**的 desugar 消息。
             // 实测自举 stage-2 就因为 `ce_zero_usize` 没进函数表而停在这里。
-            fe_diag("selfexpr", "error[E0901]: 调用回填阶段找不到被调方函数 `", src, to, tl,
-                "` —— 被调方的声明没有登记进函数表（只有顶层 `fn` 进表；本函数内的变量、缺失的声明、或作用域把声明吞掉都会走到这里）。");
+            if (is_spawn != 0) {
+                fe_diag("selfexpr", "error[E0901]: spawn 回填阶段找不到目标函数 `", src, to, tl,
+                    "` —— 目标必须由本文件的顶层 `fn` 定义（`extern fn` 声明不发码，不能作为 spawn 目标）");
+            } else {
+                fe_diag("selfexpr", "error[E0901]: 调用回填阶段找不到被调方函数 `", src, to, tl,
+                    "` —— 被调方的声明没有登记进函数表（只有顶层 `fn` 进表；本函数内的变量、缺失的声明、或作用域把声明吞掉都会走到这里）。");
+            }
             mem.heap_free(code_raw, FE_CODE_BUF);
             return 0;
+        }
+        if (is_spawn != 0) {
+            // spawn 的 lea 以 disp32 自身为基准（指令长度 7：48 8d 3d + disp32）。
+            put32le(code, site, ((tgt as i64) - ((site + 4) as i64)) as u32);
+            ci += 1;
+            continue;
         }
         // 结构体返回（sret）的调用点必须有调用方提供的目标空间（`lea rdx/r8`）。
         // 前向引用时 `fe_primary` 那一刻认不出返回类型，这里用"全部函数都已登记"的
@@ -7156,9 +7200,6 @@ const FE_CTX_LDEPTH: usize = 5814; // 当前循环嵌套深度
 /// 显式拒绝（见 fe_block 的 `try {` 分支）：嵌套 `try` 块、不可失败函数里的 `try` 块、
 /// `try` 块的尾值形态（`let x = try { … };`）。
 const FE_CTX_INTRY: usize = 5815;
-const FE_CTX_LCONT: usize = 5816; // [4] 每层 continue 目标（代码偏移）
-const FE_CTX_LBRK: usize = 5820; // [4][4] 每层 break 待回填位置
-const FE_CTX_LBRKN: usize = 5836; // [4] 每层 break 计数
 const FE_CTX_FN_O: usize = 5840;
 const FE_CTX_FN_L: usize = 6864;
 const FE_CTX_FN_R: usize = 7888;
@@ -7489,7 +7530,12 @@ const FE_CTX_DYN_META: usize = 90920;
 const FE_CTX_DYN_NIF: usize = 91314; // = FE_CTX_DYN_META + FE_DYN_META_SIZE
 const FE_CTX_DYN_NIMPL: usize = 91315;
 const FE_CTX_DYNS: usize = 91316;
-const FE_CTX_SIZE: usize = 92340; // = FE_CTX_DYNS + FE_MAX_SYMS
+/// **scope 嵌套深度**（M3-307，编译期计数）：0 = 不在任何 `scope { … }` 体内。
+/// `spawn` 只允许出现在 scope 体里（参考实现 E0710 的判据），所以它同时是
+/// "spawn 是否合法"的唯一依据；`scope` 的两个 join 计数格在**运行期栈**上（见
+/// fe_scope_stmt），不进 ctx。追加在 ctx 尾部 ⇒ 其余所有偏移一个都不动。
+const FE_CTX_SCOPE_D: usize = 92340; // = FE_CTX_DYNS + FE_MAX_SYMS
+const FE_CTX_SIZE: usize = 92341; // = FE_CTX_SCOPE_D + 1
 const FE_VK_DYN: usize = 246;
 /// VKIND 取值：**可空 dyn** `?dyn Iface`（三槽：VBASE = tag、+1 = data、+2 = vtable 指针）。
 /// interface 下标 + 1 存在 DYNS；`if (x) |s|` 解包出一个普通 FE_VK_DYN 绑定。
@@ -17777,8 +17823,7 @@ const RX_POW2_NMAX: i64 = 4000000000;
 // 节点表是 6 张平行的 24 格数组；语句表 3 张 16 格数组；其余是几个标量。
 const RX_K: usize = 0; // 节点类型（RXK_*）
 const RX_A: usize = 42; // 节点附加：变量节点 = 符号下标，二元节点 = 运算符字节
-const RX_LR: usize = 168; // [11] 打包的左/右子树索引（每节点 1 字节，0 = 无） // 左子树
-const RX_R_GONE: usize = 0; // 右子树
+const RX_LR: usize = 168; // [11] 打包的左/右子树索引（每节点 1 字节，0 = 无）
 const RX_V: usize = 84; // 字面量值（i64 按位存进 usize：同宽转换，零指令）
 const RX_W: usize = 126; // 变量节点的帧槽号
 const RX_ST: usize = 179; // 语句的目标变量下标
@@ -21413,6 +21458,562 @@ fn fe_struct_lit_fill(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: 
 /// 为什么用包装层而不是在 `fe_block_inner` 的每条 `return` 上各写一遍：它有三百多条
 /// `return`（含几十条错误出口），漏一条就是"深度恢复错"——那类缺陷上次让下一个函数继承
 /// 了错误的循环深度（静默生成错代码）。包装层只有一处写、一处恢复，漏不了。
+// ---------------------------------------------------------------------------
+// **`scope` / `spawn`（M3-307）：真线程 + join**
+//
+// 参考实现的语义（RFC-0009）：`scope { spawn f(args); … }` 里每条 `spawn` 起一个
+// **并发**执行的子任务，`scope` 退出时**等待全部子任务完成**（结构化并发）。
+// 所以这里**绝不能**把 `spawn` 编成"顺序调用"——单看输出可能一样，并发语义是假的。
+//
+// 本后端（syscall-only，没有 libc/pthread）的做法：
+//   * 子栈：`mmap` 一块 256 KiB 匿名私有映射（内核清零）；
+//   * 线程：`clone(flags = CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_SYSVSEM|SIGCHLD,
+//     child_stack)`（x86-64 系统调用号 56）。**故意不用 CLONE_THREAD**：带 CLONE_THREAD
+//     的子任务不能用 `wait4` 回收（它同属一个线程组），join 就得引入 futex +
+//     CLONE_CHILD_CLEARTID 的地址一致性检查；而 `SIGCHLD` 子进程与父进程共享地址空间
+//     （CLONE_VM），"子任务读父进程的变量"这一语义等价，join 通道却是内核现成的。
+//   * 子入口：`clone` 在子侧返回 0，那一侧直接跑一段**内联桩**（`pop` 出目标函数地址与
+//     实参 → `call` → `exit(60)`）。桩必须内联发射：`clone` 若包在一个普通函数里，
+//     子侧会 `ret` 回一个只存在于父栈、子栈上并不存在的调用帧（实测必段错误）。
+//   * join：`scope` 入口在**父栈**上压两格（`[rsp]` = 本 scope 成功 spawn 的计数，
+//     `[rsp+8]` = wait4 的状态字）；scope 体里每条 spawn 成功后在父侧 `inc [rsp]`；
+//     scope 退出时跑 `while ([rsp] != 0) { wait4(-1,&st,0,0); [rsp] -= 1 }`，然后
+//     `add rsp,16`。用 `wait4(-1)`（等任意子进程）而不是 pid 表：被回收的每个子进程
+//     恰好把计数减一，全部 join 加起来正好回收全部子任务 —— 嵌套 scope 即使交错回收
+//     也不会漏等、也不会死等（`wait4` 只回收**已结束**的子任务，所以"被别的 scope
+//     提前回收"仍满足该子任务已完成）。
+//   * 判据（全部**具名拒绝**，绝不半对）：`spawn` 只能出现在 `scope` 体内（参考实现
+//     E0710）；目标必须是本文件顶层函数；形参 0..4 个标量整型/bool；返回标量整型/
+//     bool/void（结构体/`str`/切片/`!T` 的返回要 sret/两字/错误 tag 通道，桩里是另一套
+//     ABI，本切片不做）。`scope` 体里出现 `return` / `break` / `continue` / `defer`
+//     也拒绝：它们会跳过 scope 退出处的 join（子任务可能在父任务离开 scope 后还在跑）。
+// ---------------------------------------------------------------------------
+
+/// 子栈大小 256 KiB；子栈顶预留 48 字节（目标地址 + 最多 4 个实参格）。
+/// 两个数直接写在发射点，避免把声明级 dump 表挤过 1024 项固定预算。
+/// `clone` 的 flags：CLONE_VM(0x100)|CLONE_FS(0x200)|CLONE_FILES(0x400)|CLONE_SIGHAND(0x800)
+/// |CLONE_SYSVSEM(0x40000)|SIGCHLD(17) = 0x40F11 = 266001。
+/// （常量直接写在发射点：保留这一顶层声明预算给真正需要共享的符号。）
+
+/// `src[off..off+len)` 这个类型名是不是**标量整型 / bool**（spawn 形参/返回允许的集合）。
+fn fe_scalar_int_ty(src: str, off: usize, len: usize) -> bool {
+    if (fe_ident_is(src, off, len, "i8") or fe_ident_is(src, off, len, "i16") or fe_ident_is(src,
+        off, len, "i32") or fe_ident_is(src, off, len, "i64") or fe_ident_is(src, off, len, "u8") or
+        fe_ident_is(src, off, len, "u16") or fe_ident_is(src, off, len, "u32") or fe_ident_is(src,
+        off, len, "u64") or fe_ident_is(src, off, len, "usize") or fe_ident_is(src, off, len,
+        "isize") or fe_ident_is(src, off, len, "bool")) {
+        return true;
+    }
+    return false;
+}
+
+/// `spawn` 的目标签名判定：返回形参个数（0..FE_MAX_REGS）；不支持返回 `usize_max()`。
+///
+/// 可支持 = 形参全是标量整型/bool（整字传递，与普通调用同一条 ABI）；
+/// 返回类型是标量整型/bool/void（`void` 也是标量出口，甲方的 `mov edi,eax` 安全）。
+/// 结构体形参要地址、`str`/切片要两字、结构体返回要 sret 槽、`!T` 要错误 tag ——
+/// 桩里都得另铺 ABI，本切片不做，这里显式返回 `usize_max()` 让调用点具名拒绝。
+fn fe_spawn_sig(src: str, to: usize, tl: usize) -> usize {
+    let n = @len(src);
+    var i: usize = 0;
+    while (i < n) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (fe_kw_word(src, i, "fn")) {
+            var q = i + 2;
+            ce_skip_ws(src, &mut q);
+            let no = q;
+            let na = sx_scan_ident(src, q);
+            if (na > no and na - no == tl and str_eq_at(src, no, to, tl)) {
+                q = na;
+                ce_skip_ws(src, &mut q);
+                if (q >= n or src[q] != 40) {
+                    return usize_max();
+                }
+                q += 1;
+                var count: usize = 0;
+                ce_skip_ws(src, &mut q);
+                if (q < n and src[q] == 41) {
+                    q += 1;
+                } else {
+                    while (q < n) {
+                        ce_skip_ws(src, &mut q);
+                        let po = q;
+                        let pa = sx_scan_ident(src, q);
+                        if (pa == po) {
+                            return usize_max();
+                        }
+                        q = pa;
+                        ce_skip_ws(src, &mut q);
+                        if (q >= n or src[q] != 58) {
+                            return usize_max();
+                        }
+                        q += 1;
+                        ce_skip_ws(src, &mut q);
+                        let tyo = q;
+                        let tya = sx_scan_ident(src, q);
+                        if (tya == tyo or not fe_scalar_int_ty(src, tyo, tya - tyo)) {
+                            return usize_max();
+                        }
+                        count += 1;
+                        q = tya;
+                        ce_skip_ws(src, &mut q);
+                        if (q < n and src[q] == 44) {
+                            q += 1;
+                            continue;
+                        }
+                        if (q < n and src[q] == 41) {
+                            q += 1;
+                            break;
+                        }
+                        return usize_max();
+                    }
+                }
+                if (count > FE_MAX_REGS) {
+                    return usize_max();
+                }
+                ce_skip_ws(src, &mut q);
+                if (q + 1 < n and src[q] == 45 and src[q + 1] == 62) {
+                    q += 2;
+                    ce_skip_ws(src, &mut q);
+                    if (q < n and (src[q] == 33 or src[q] == 63)) {
+                        return usize_max(); // `!T` / `?T`：错误 tag / 可空 tag 通道
+                    }
+                    let ro = q;
+                    let ra = sx_scan_ident(src, q);
+                    if (ra == ro) {
+                        return usize_max();
+                    }
+                    if (not fe_ident_is(src, ro, 4, "void") and not fe_scalar_int_ty(src, ro, ra
+                        - ro)) {
+                        return usize_max();
+                    }
+                }
+                return count;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+/// `scope { … }`（`*pos` 指向 `scope` 关键字；调用方已确认后面是 `{`）。
+/// 编完块体后发射 **join**，再回退槽位与符号（与裸块同一套作用域规则）。
+fn fe_scope_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
+    usize, done: *mut usize, rj: *mut usize, nrj: *mut usize, data: *mut u8, ctx: *mut usize) -> usize {
+    var c = c0;
+    var q = *pos + 5;
+    ce_skip_ws(src, &mut q);
+    let bo = q; // `{`
+    let bend = fe_skip_pair(src, bo, 123, 125);
+    if (bend == usize_max()) {
+        fe_diag("selfexpr", "error[E0901]: `scope` 块缺 `}`", src, bo, 1, "");
+        * err = true;
+        return c;
+    }
+    // 会**跳过** scope 退出处 join 的语句：具名拒绝（子任务可能还在跑，join 就丢了，
+    // 那就不再是结构化并发 —— 宁可不收，绝不半对）。
+    var sp = bo + 1;
+    while (sp + 1 < bend) {
+        let nz = fe_mx_noise(src, sp);
+        if (nz != sp) {
+            sp = nz;
+            continue;
+        }
+        if (fe_kw_word(src, sp, "return") or fe_kw_word(src, sp, "break") or fe_kw_word(src, sp,
+            "continue") or fe_kw_word(src, sp, "defer")) {
+            fe_diag("selfexpr", "error[E0901]: `scope` 体内的 `", src, sp, 6,
+                "` —— 它会跳过 scope 退出处的 join（子任务可能在父任务已经离开 scope 之后还在跑），那就不是结构化并发了；--cc=self 的 scope 体要求是直线代码，退出语句请写在 scope 外面");
+            * err = true;
+            return c;
+        }
+        sp += 1;
+    }
+    // 两个 8 字节计数格压在**父栈**上：`[rsp]` = 本 scope 成功 spawn 的个数，
+    // `[rsp+8]` = wait4 的状态字。scope 体里的压/弹都成对，所以退出时 rsp 正好指回来。
+    * (code + c) = 0x6a; // push imm8（spawn 计数 = 0）
+    * (code + (c + 1)) = 0;
+    c += 2;
+    * (code + c) = 0x6a; // push imm8（wait4 状态字 = 0）
+    * (code + (c + 1)) = 0;
+    c += 2;
+    * pos = bo + 1;
+    let tpsc = *(ctx + FE_CTX_SLOT);
+    let nssc = *ns;
+    let ptdsc = *(ctx + FE_CTX_TAILD);
+    * (ctx + FE_CTX_TAILD) = depth + 1;
+    * (ctx + FE_CTX_SCOPE_D) = *(ctx + FE_CTX_SCOPE_D) + 1;
+    c = fe_block(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs, cto,
+        ctl, nc, depth + 1, done, rj, nrj, data, ctx);
+    * (ctx + FE_CTX_SCOPE_D) = *(ctx + FE_CTX_SCOPE_D) - 1;
+    * (ctx + FE_CTX_TAILD) = ptdsc;
+    if (*err) {
+        return c;
+    }
+    // `fe_block` 不消费结尾 `}`（约定与其它调用点一致：由调用方吃掉）
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) != 125) {
+        fe_diag("selfexpr", "error[E0901]: `scope` 块缺 `}`", src, *pos, 1, "");
+        * err = true;
+        return c;
+    }
+    * pos += 1;
+    // ---- join：while ([rsp] != 0) { wait4(-1, 状态字, 0, 0); [rsp] -= 1 } ----
+    let jtop = c;
+    * (code + c) = 0x48; // cmp qword [rsp], 0
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0x3c;
+    * (code + (c + 3)) = 0x24;
+    * (code + (c + 4)) = 0;
+    c += 5;
+    * (code + c) = 0x0f; // je join_done（rel32 回填）
+    * (code + (c + 1)) = 0x84;
+    put32le(code, c + 2, 0);
+    let jdone = c + 2;
+    c += 6;
+    * (code + c) = 0xbf; // mov edi,-1（wait4 的 pid = -1：等任意子进程）
+    put32le(code, c + 1, 0xffffffff);
+    c += 5;
+    * (code + c) = 0x48; // lea rsi,[rsp+8]（状态字）
+    * (code + (c + 1)) = 0x8d;
+    * (code + (c + 2)) = 0x74;
+    * (code + (c + 3)) = 0x24;
+    * (code + (c + 4)) = 0x08;
+    c += 5;
+    * (code + c) = 0x31; // xor edx,edx（options = 0：阻塞等待）
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    * (code + c) = 0x45; // xor r10d,r10d（rusage = NULL）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xd2;
+    c += 3;
+    * (code + c) = 0xb8; // mov eax,61（SYS_wait4）
+    put32le(code, c + 1, 61);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    * (code + c) = 0x48; // dec qword [rsp]（回收一个 ⇒ 计数 -1；ECHILD 也减，保证不死等）
+    * (code + (c + 1)) = 0xff;
+    * (code + (c + 2)) = 0x0c;
+    * (code + (c + 3)) = 0x24;
+    c += 4;
+    * (code + c) = 0xe9; // jmp join 循环头
+    put32le(code, c + 1, 0);
+    cg_patch_rel32(code, c + 1, jtop);
+    c += 5;
+    cg_patch_rel32(code, jdone, c);
+    * (code + c) = 0x48; // add rsp,16（弹掉两个计数格）
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0xc4;
+    * (code + (c + 3)) = 16;
+    c += 4;
+    * (ctx + FE_CTX_SLOT) = tpsc;
+    fe_sym_rollback(ctx, so, sl, ns, nssc);
+    return c;
+}
+
+/// `spawn f(args);`（`*pos` 指向 `spawn`）。**真线程**：mmap 子栈 + `clone` + 子入口桩。
+/// 实参照普通调用求值（标量结果在 rax），先压父栈，再按栈序搬到子栈顶。
+fn fe_spawn_stmt(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
+    sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
+    *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    var q = *pos + 5;
+    ce_skip_ws(src, &mut q);
+    let to = q;
+    let ta = sx_scan_ident(src, q);
+    if (ta == to) {
+        fe_diag("selfexpr", "error[E0901]: `spawn` 后面必须是 `函数名(实参)`", src, *pos, 5, "");
+        * err = true;
+        return c;
+    }
+    q = ta;
+    ce_skip_ws(src, &mut q);
+    if (q >= @len(src) or src[q] != 40) {
+        fe_diag("selfexpr", "error[E0901]: `spawn", src, *pos, ta - *pos,
+            "` 后面必须是 `函数名(实参)` —— `spawn` 的目标只能是**调用**，不是表达式");
+        * err = true;
+        return c;
+    }
+    if (*(ctx + FE_CTX_SCOPE_D) == 0) {
+        fe_diag("selfexpr", "error[E0901]: `spawn` 不在 `scope` 里", src, *pos, 5,
+            " —— 结构化并发要求子任务的生命周期被外层 `scope { … }` 包住（参考实现报 E0710）；把这条 spawn 放进 scope 体里，或用普通函数调用");
+        * err = true;
+        return c;
+    }
+    // 目标必须是**顶层**函数，但可以定义在本调用点之后（前向 spawn）：按源码扫描
+    // 顶层声明，而不是依赖此刻还没填满的函数表。花括号深度排除 struct 方法、嵌套块
+    // 和其它同名文本。顶层判据刻意内联：selfexpr 的 dump 表受 1024 项固定预算约束。
+    var top_found = false;
+    var top_dep: usize = 0;
+    var top_i: usize = 0;
+    while (top_i < @len(src) and not top_found) {
+        let top_nz = fe_mx_noise(src, top_i);
+        if (top_nz != top_i) {
+            top_i = top_nz;
+            continue;
+        }
+        if (src[top_i] == 123) {
+            top_dep += 1;
+            top_i += 1;
+            continue;
+        }
+        if (src[top_i] == 125) {
+            if (top_dep > 0) {
+                top_dep -= 1;
+            }
+            top_i += 1;
+            continue;
+        }
+        if (top_dep == 0 and fe_kw_word(src, top_i, "fn")) {
+            var top_q = top_i + 2;
+            ce_skip_ws(src, &mut top_q);
+            let top_no = top_q;
+            let top_na = sx_scan_ident(src, top_q);
+            if (top_na > top_no and top_na - top_no == ta - to and str_eq_at(src, top_no, to, ta
+                - to)) {
+                top_q = top_na;
+                ce_skip_ws(src, &mut top_q);
+                if (top_q < @len(src) and src[top_q] == 40) {
+                    top_found = true;
+                    break;
+                }
+            }
+            top_i = top_na;
+            continue;
+        }
+        top_i += 1;
+    }
+    if (not top_found) {
+        fe_diag("selfexpr", "error[E0901]: `spawn` 的目标 `", src, to, ta - to,
+            "` 不是本文件的顶层函数：--cc=self 的 spawn 只接受本文件里定义的顶层函数（方法/函数指针/外部符号要另一套调用与 ABI 通道，本切片不做）");
+        * err = true;
+        return c;
+    }
+    let k = fe_spawn_sig(src, to, ta - to);
+    if (k == usize_max()) {
+        fe_diag("selfexpr", "error[E0901]: `spawn` 的目标 `", src, to, ta - to,
+            "` 的签名超出本切片：--cc=self 的 spawn 只支持 **0..4 个标量整型/bool 形参** 与 **标量整型/bool/void 返回**；结构体/`str`/切片形参与返回、`!T`/`?T` 返回都要在子线程入口桩里铺另一套 ABI（sret 槽 / 两字返回 / 错误 tag），本切片不做");
+        * err = true;
+        return c;
+    }
+    * pos = q + 1; // 吃掉 `(`
+    var i2: usize = 0;
+    if (k == 0) {
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_diag("selfexpr", "error[E0901]: `spawn` 的实参个数与目标形参不符", src, to, ta - to,
+                "：目标函数没有形参，这里却写了实参");
+            * err = true;
+            return c;
+        }
+        * pos += 1;
+    }
+    while (i2 < k) {
+        ce_skip_ws(src, pos);
+        let c2 = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
+        if (*err) {
+            return c2;
+        }
+        c = c2;
+        * (code + c) = 0x50; // push rax（实参先上父栈，等一下按栈序搬到子栈）
+        c += 1;
+        ce_skip_ws(src, pos);
+        if (i2 + 1 < k) {
+            if (ce_peek(src, *pos) == 44) {
+                *pos += 1;
+            } else {
+                fe_diag("selfexpr", "error[E0901]: `spawn` 的实参个数与目标形参不符", src, to, ta - to,
+                    "：实参之间必须有 `,`，且个数要等于目标形参个数（本切片不做默认值/可变参数）");
+                * err = true;
+                return c;
+            }
+        } else {
+            if (ce_peek(src, *pos) == 41) {
+                *pos += 1;
+            } else {
+                fe_diag("selfexpr", "error[E0901]: `spawn` 的实参个数与目标形参不符", src, to, ta - to,
+                    "：实参个数必须等于目标形参个数（本切片不做默认值/可变参数）");
+                * err = true;
+                return c;
+            }
+        }
+        i2 += 1;
+    }
+    // ---- 子栈：mmap(NULL, 256 KiB, RW, PRIVATE|ANON, -1, 0) ----
+    * (code + c) = 0xbe; // mov esi,262144
+    put32le(code, c + 1, 262144);
+    c += 5;
+    * (code + c) = 0xb8; // mov eax,9（SYS_mmap）
+    put32le(code, c + 1, 9);
+    c += 5;
+    * (code + c) = 0x31; // xor edi,edi（addr = NULL：内核挑地址）
+    * (code + (c + 1)) = 0xff;
+    c += 2;
+    * (code + c) = 0xba; // mov edx,3（PROT_READ|PROT_WRITE）
+    put32le(code, c + 1, 3);
+    c += 5;
+    * (code + c) = 0x41; // mov r10d,0x22（MAP_PRIVATE|MAP_ANONYMOUS）
+    * (code + (c + 1)) = 0xba;
+    put32le(code, c + 2, 0x22);
+    c += 6;
+    * (code + c) = 0x49; // mov r8,-1（fd）
+    * (code + (c + 1)) = 0xc7;
+    * (code + (c + 2)) = 0xc0;
+    put32le(code, c + 3, 0xffffffff);
+    c += 7;
+    * (code + c) = 0x45; // xor r9d,r9d（offset = 0）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xc9;
+    c += 3;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall → rax = 地址 / -errno
+    * (code + c) = 0x48; // cmp rax,-4096（无符号 above = 出错）
+    * (code + (c + 1)) = 0x3d;
+    put32le(code, c + 2, 0xfffff000);
+    c += 6;
+    * (code + c) = 0x0f; // ja 失败路径（丢弃实参、跳过本次 spawn）
+    * (code + (c + 1)) = 0x87;
+    put32le(code, c + 2, 0);
+    let ja_fail = c + 2;
+    c += 6;
+    * (code + c) = 0x48; // lea rsi,[rax+262096]（子栈顶，256KiB - 48）
+    * (code + (c + 1)) = 0x8d;
+    * (code + (c + 2)) = 0xb0;
+    put32le(code, c + 3, 262096);
+    c += 7;
+    // 父栈顶是**最后一个**实参 ⇒ 逐个 pop 后按 "arg_i → [S+8*(i+1)]" 落位
+    var j: usize = k;
+    while (j > 0) {
+        *(code + c) = 0x59; // pop rcx
+        c += 1;
+        * (code + c) = 0x48; // mov [rsi+8*j],rcx
+        * (code + (c + 1)) = 0x89;
+        * (code + (c + 2)) = 0x8e;
+        put32le(code, c + 3, (j * 8) as u32);
+        c += 7;
+        j -= 1;
+    }
+    // 子栈顶格：目标函数地址。目标可能定义在本调用点之后，因此登记一条**按名字**
+    // 解析的 spawn 重定位，等所有函数发射完后统一回填（不占通用 fn-index 补丁表）。
+    * (code + c) = 0x48; // lea rdi,[rip+disp32]
+    * (code + (c + 1)) = 0x8d;
+    * (code + (c + 2)) = 0x3d;
+    put32le(code, c + 3, 0);
+    if (*nc >= FE_MAX_CALLS) {
+        fe_diag("selfexpr", "error[E0901]: spawn 目标重定位表已满", src, *pos, 5,
+            "：--cc=self 一次编译最多登记 FE_MAX_CALLS 个调用/spawn 位点（=16384）");
+        * err = true;
+        return c;
+    }
+    * (cs + *nc) = c + 3 + 16777216;
+    * (cto + *nc) = to;
+    * (ctl + *nc) = ta - to;
+    * nc = *nc + 1;
+    c += 7;
+    * (code + c) = 0x48; // mov [rsi],rdi（子入口桩的第一条 `pop rax` 取它）
+    * (code + (c + 1)) = 0x89;
+    * (code + (c + 2)) = 0x3e;
+    c += 3;
+    // ---- clone(flags, S, 0, 0, 0)：x86-64 系统调用号 56 ----
+    * (code + c) = 0xbf; // mov edi,0x40f11 (CLONE_VM|FS|FILES|SIGHAND|SYSVSEM|SIGCHLD)
+    put32le(code, c + 1, 266001);
+    c += 5;
+    * (code + c) = 0x31; // xor edx,edx（parent_tidptr）
+    * (code + (c + 1)) = 0xd2;
+    c += 2;
+    * (code + c) = 0x45; // xor r10d,r10d（child_tidptr）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xd2;
+    c += 3;
+    * (code + c) = 0x45; // xor r8d,r8d（tls）
+    * (code + (c + 1)) = 0x31;
+    * (code + (c + 2)) = 0xc0;
+    c += 3;
+    * (code + c) = 0xb8; // mov eax,56（SYS_clone）
+    put32le(code, c + 1, 56);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    * (code + c) = 0x85; // test eax,eax
+    * (code + (c + 1)) = 0xc0;
+    c += 2;
+    * (code + c) = 0x0f; // jz 子入口（rax == 0 ⇒ 我是子线程）
+    * (code + (c + 1)) = 0x84;
+    put32le(code, c + 2, 0);
+    let jz_child = c + 2;
+    c += 6;
+    * (code + c) = 0x0f; // js 跳过计数（clone 失败：rax = -errno）
+    * (code + (c + 1)) = 0x88;
+    put32le(code, c + 2, 0);
+    let js_skip = c + 2;
+    c += 6;
+    * (code + c) = 0x48; // inc qword [rsp]（父侧：本 scope 成功 spawn 计数 +1）
+    * (code + (c + 1)) = 0xff;
+    * (code + (c + 2)) = 0x04;
+    * (code + (c + 3)) = 0x24;
+    c += 4;
+    let skip_c = c;
+    * (code + c) = 0xe9; // jmp 汇合（父线程跳过子入口桩）
+    put32le(code, c + 1, 0);
+    let jmp_cont = c + 1;
+    c += 5;
+    // ---- 子入口桩（只有子线程走到这里；它以 `exit` 结束，绝不落回父路径）----
+    cg_patch_rel32(code, jz_child, c);
+    * (code + c) = 0x58; // pop rax（目标函数地址）
+    c += 1;
+    var pr: usize = 0;
+    while (pr < k) {
+        if (pr == 0) {
+            *(code + c) = 0x5f; // pop rdi（实参 0）
+        } else if (pr == 1) {
+            *(code + c) = 0x5e; // pop rsi（实参 1）
+        } else if (pr == 2) {
+            *(code + c) = 0x5a; // pop rdx（实参 2）
+        } else {
+            *(code + c) = 0x59; // pop rcx（实参 3）
+        }
+        c += 1;
+        pr += 1;
+    }
+    * (code + c) = 0x48; // and rsp,-16（`call` 前 16 字节对齐，与 SysV 一致）
+    * (code + (c + 1)) = 0x83;
+    * (code + (c + 2)) = 0xe4;
+    * (code + (c + 3)) = 0xf0;
+    c += 4;
+    * (code + c) = 0xff; // call rax（在子栈上调用目标函数）
+    * (code + (c + 1)) = 0xd0;
+    c += 2;
+    * (code + c) = 0x89; // mov edi,eax（退出码 = 返回值；join 只看完成，不看状态）
+    * (code + (c + 1)) = 0xc7;
+    c += 2;
+    * (code + c) = 0xb8; // mov eax,60（SYS_exit：只结束本子进程，不影响父线程组）
+    put32le(code, c + 1, 60);
+    c += 5;
+    c = cg_b2(code, c, 0x0f, 0x05); // syscall
+    // ---- mmap 失败：父栈上压着的实参还没搬走，这里成对弹掉再跳过本次 spawn ----
+    cg_patch_rel32(code, ja_fail, c);
+    var pk: usize = 0;
+    while (pk < k) {
+        *(code + c) = 0x59; // pop rcx（丢弃）
+        c += 1;
+        pk += 1;
+    }
+    // ---- 汇合点 ----
+    cg_patch_rel32(code, jmp_cont, c);
+    cg_patch_rel32(code, js_skip, skip_c);
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 59) {
+        *pos += 1;
+    }
+    return c;
+}
+
 fn fe_block(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so: *mut usize,
     sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize, f_np:
     *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize, depth:
@@ -21550,6 +22151,32 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             * (ctx + FE_CTX_SLOT) = tpsc;
             fe_sym_rollback(ctx, so, sl, ns, nssc);
+            continue;
+        }
+        // **`scope { … }`（M3-307）**：结构化并发的 scope 块。语义与裸块同（作用域、
+        // 槽位回退），但退出时要 join 本 scope 的全部 spawn。判据：标识符 `scope` 不是
+        // 局部符号，且后面紧跟 `{`（否则让位给普通语句路径）。
+        if (fe_kw_word(src, *pos, "scope") and fe_sym_find(so, sl, *ns, src, *pos, 5) ==
+            usize_max()) {
+            var sq = *pos + 5;
+            ce_skip_ws(src, &mut sq);
+            if (sq < @len(src) and src[sq] == 123) {
+                c = fe_scope_stmt(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start,
+                    f_np, nf, cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx);
+                if (*err) {
+                    return c;
+                }
+                continue;
+            }
+        }
+        // **`spawn f(args);`（M3-307）**：真线程（mmap 子栈 + `clone`），不是顺序调用。
+        if (fe_kw_word(src, *pos, "spawn") and fe_sym_find(so, sl, *ns, src, *pos, 5) ==
+            usize_max()) {
+            c = fe_spawn_stmt(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                nf, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
             continue;
         }
         // "最后一条语句"标志：在**块终止判定之后**、语句开头清 0，`return` 分支置 1、
@@ -38948,7 +39575,6 @@ const FE_MO_AI_L: usize = 5849; // 聚合实例名长度 [48]
 const FE_MO_NA: usize = 5897; // 聚合声明数 [1]
 const FE_MO_NAINST: usize = 5898; // 聚合实例数 [1]
 const FE_MO_EXPECT: usize = 5899; // 当前语句的期望聚合实例下标（usize_max = 无） [1]
-const FE_MO_MNB: usize = 5900; // 方法 mangled 名缓冲指针 [1]
 const FE_MO_GC_O: usize = 5901; // 类型参数**约束**名 off（0 = 无约束） [256]
 const FE_MO_GC_L: usize = 6157; // 类型参数约束名 len [256]
 const FE_MO_PK_K: usize = 6413; // 形参种类（0 = 值 / 1 = `[]T` / 2 = `[]标量`） [512]
@@ -43668,6 +44294,98 @@ fn fe_generic_interfaces(src: str, ok: *mut bool) -> str {
         return "";
     }
     return obs_rt.zrt_str_make(out, tot + @len(rest));
+}
+
+// ---------------------------------------------------------------------------
+// **`shared class` → `struct`（M3-307）**
+//
+// 为什么是**文本改写**而不是第二套结构体解析：结构体布局、字段登记、构造字面量、
+// 字段读写、方法脱糖（`fe_desugar_methods` 只认 `struct` 关键字）、按值传参/返回
+// 全都只认 `struct`。把 `shared class NAME` 换成 `struct NAME` 之后，上述**每一条**
+// 路径原样复用 —— 不新增结构体语义的分叉。改写只缩短源码（`shared <ws> class`
+// 12 字节 → `struct` 6 字节），之后所有偏移都基于新文本（`fe_monomorphize` 同样
+// 会重写源码，先例一致；诊断位置因此以改写后的文本为准）。
+//
+// 只改写**完整形状**（`shared` + 空白 + `class` + 空白 + 类型名）；`shared` 用在
+// 别处（`shared var` 等）仍由 `fe_refuse_unsupported` 具名拒绝，绝不放行成静默失败。
+// 源码里没有 `shared class` 时**原样返回 src**（零成本、逐字节不变）。
+// ---------------------------------------------------------------------------
+
+/// `shared class NAME { … }` → `struct NAME { … }`。
+fn fe_desugar_shared_class(src: str, ok: *mut bool) -> str {
+    let n = @len(src);
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (fe_kw_word(src, i, "shared")) {
+            var q = i + 6;
+            ce_skip_ws(src, &mut q);
+            if (fe_kw_word(src, q, "class")) {
+                var r = q + 5;
+                ce_skip_ws(src, &mut r);
+                if (r < n and sc_tk_start(src, r)) {
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if (count == 0) {
+        return src;
+    }
+    let out_raw = mem.heap_alloc(FE_MAX_SRC) catch |e| {
+        fe_diag("selfexpr", "error[E0901]: `shared class` 脱糖：", src, 0, 0,
+            "：输出缓冲分配失败（内存不足，需要 FE_MAX_SRC = 4 MiB）");
+        * ok = false;
+        return "";
+    };
+    let out: *mut u8 = out_raw as *mut u8;
+    var tot: usize = 0;
+    i = 0;
+    while (i < n) {
+        let nz = fe_mx_noise(src, i);
+        if (nz != i) {
+            // 注释 / 字符串字面量整段照抄（不在里面找关键字）
+            var k = i;
+            while (k < nz) {
+                *(out + tot) = src[k];
+                tot += 1;
+                k += 1;
+            }
+            i = nz;
+            continue;
+        }
+        if (fe_kw_word(src, i, "shared")) {
+            var q = i + 6;
+            ce_skip_ws(src, &mut q);
+            if (fe_kw_word(src, q, "class")) {
+                var r = q + 5;
+                ce_skip_ws(src, &mut r);
+                if (r < n and sc_tk_start(src, r)) {
+                    *(out + tot) = 115; // 's'
+                    * (out + (tot + 1)) = 116; // 't'
+                    * (out + (tot + 2)) = 114; // 'r'
+                    * (out + (tot + 3)) = 117; // 'u'
+                    * (out + (tot + 4)) = 99; // 'c'
+                    * (out + (tot + 5)) = 116; // 't'
+                    tot += 6;
+                    // 从 `class` 关键字**之后**继续抄：中间的空白（`class` 与类型名之间）
+                    // 由正常拷贝循环原样带出来（`shared class\n  Counter` 这类换行也保真）。
+                    i = q + 5;
+                    continue;
+                }
+            }
+        }
+        * (out + tot) = src[i];
+        tot += 1;
+        i += 1;
+    }
+    return obs_rt.zrt_str_make(out, tot);
 }
 
 // ---------------------------------------------------------------------------

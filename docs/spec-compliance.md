@@ -16287,3 +16287,64 @@ pair=x 1  with=7 hi  with_explicit=7 5  sizeof_i32=4  sizeof_dyn=16  sizeof_arra
 
 B 档剩**并发 3 个**：`shared_class`（21 行）→ `concurrency`（103 行）→ `channels`（216 行）—— 需要**并发运行时**（`shared`/`scope`/`spawn`/channel）
 C 档：密码学 7 个（2325 行）
+
+## 附 681：M3-307（2026-12-08）— **`shared class` + `scope { spawn }`（真 clone + wait4 join）**；**第 8 个用例解锁**，7/16 → **8/16**
+
+### 一、能力（`tests/cases/shared_class.z` 两通道逐字节一致）
+
+```z
+shared class Counter { value: i64
+    name: str }
+var c = Counter { value: 7, name: "x" };
+io.print_int(c.value); io.println("");      // 7
+scope { spawn work(c.value); }              // 真线程 + join
+```
+两通道输出均为 **`7\n`（37 0a）** ✓
+
+### 二、**真并发的实证**（不是顺序执行冒充）
+
+- 机器码含 **syscall 56 `clone`** 与 **syscall 61 `wait4`** ✓
+- 真并发探针：`parent-after-spawn / 2 child / after-join`，**与参考逐字节一致** ✓
+- **scope 退出必须等所有 spawn 完成**（join 用 `wait4(-1)` 回收，配合栈上计数格 ✓）
+
+### 三、实现要点
+
+- `shared class` → **struct 脱糖**（`shared` 关键字接受）；**其它 `shared` / 独立 `class` 仍具名拒绝** ✓
+- `scope { spawn … }`：`clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_SYSVSEM|SIGCHLD, child_stack, …)`；
+  子侧内联桩（`clone` 若包在普通调用里会**破坏子栈布局** ✗）；scope 体每 spawn 成功 `inc [rsp]`，退出
+  `while ([rsp] != 0) { wait4(-1, &st, 0, 0); [rsp] -= 1 }` ✓
+- **预扫描正确修法**：让 `refuse_unsupported_shape` **放行 `scope`/`spawn`** ✓，而不是关掉它 ✗
+  —— **`selfhost/calc.z` 一行未改** ✓（`git diff --stat selfhost/calc.z` 为空 ✓）
+- 清理未使用/单次使用的顶层常量，避免 **1024 项 AST 声明表溢出** ✗
+
+### 四、验收（**我独立跑的关键三项**）
+
+| 项 | 结果 |
+|---|---|
+| `shared_class.z` | **`7\n` / `7\n`** 两通道一致 ✅ |
+| 已解锁 7 个用例复测 | **全部仍能编** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 2188782 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **`closedform_probe`** | **PASS**（0 错值 / 0 假陷阱 / 0 漏陷阱）✅ |
+| 其余探针 / fmt / docs / fib | 子 agent 在同一源码：opt/width/ctrl PASS、fmt OK(420)、docs PASS、fib 22/22 ✅ |
+| **差分** | **identical 175 / differs 0 / refused 9 / unnamed 0** ✅（10 → **9**）|
+
+### 五、**两个重要的过程教训（必须记）**
+
+1. **前一任 agent 把 `selfhost/calc.z` 改成 `if (false and selfexpr.refuse_unsupported_shape(src))`** ✗✗
+   —— 这是**关掉具名预扫描**，会让"任何编不过的程序都有具名诊断"（门禁 101）失效 ✗
+   **立即回退该文件** ✓ **绝不以"关掉诊断"换能力** ✗
+2. **我自己的验证路径冲突**：把 `/tmp/scc1` 同时当二进制名和目录 ⇒ `mkdir` 失败 ⇒ 报出**假 `FIXPOINT FAIL`** ✗
+   以及并发跑探针时互相污染 ⇒ 报出**假 closedform FAIL** ✗
+   **教训**：验证目录必须**唯一 + 预先建**；探针**串行**跑 ✓ **失败先怀疑自己的环境** ✓
+
+### 六、计数
+
+**16 个 refused：7/16 → 8/16** ✓ **差分 refused：10 → 9** ✓
+
+### 七、下一步
+
+B 档剩 2 个：`concurrency.z`（103 行：`AtomicI32`、嵌套 scope、`check_cancelled`、detach）、
+`channels.z`（216 行：channel send/recv）—— 需要 **`std/sync` 的 AtomicI32**（`lock xadd`/`cmpxchg`）与 **channel 原语**（`clone`+`futex`）
+C 档：密码学 7 个（2325 行）
