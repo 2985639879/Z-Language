@@ -21018,6 +21018,44 @@ fn fe_struct_chain_resolve(ctx: *mut usize, src: str, so: *mut usize, sl: *mut u
 }
 
 /// 把 `from_slot` 起的 `n` 个槽整段拷到 `to_slot` 起（结构体按值拷贝的唯一发射点）。
+// ---------------------------------------------------------------------------
+// **数组整体值**（M3-288 x25519 切片）：`[N]T` 值在这几个位点上的物化/拷贝。
+// 在此之前只有 `let/var NAME = f();`（f 返回 `[N]T`）一个位点会准备 N 格目标空间，
+// 于是 `var c = c_in;`（数组变量 → 本地数组拷贝）走到通用标量通道**零诊断中止**，
+// 其余位点（`x = f();` / `x = s.a;` / `return f();` / `F2 { a: ra }` / `g(f());`）各自具名拒绝。
+// 下面几条是**同一套槽布局**（`fe_arr_origin_slot` / 升序布局）的搬运，不改任何语义：
+// 目标与来源的 N、元素形态必须完全一致，否则仍然具名拒绝，绝不按机器字猜。
+/// 数组符号的**总槽数**（`[N]u8` 字节紧凑 = ceil(N/8)，其余 = N）。
+fn fe_arr_whole_nslots(ctx: *mut usize, sym: usize) -> usize {
+    let n = *(ctx + FE_CTX_ARR + sym);
+    if (*(ctx + FE_CTX_U8SL + sym) == 1) {
+        return (n + 7) / 8;
+    }
+    return n;
+}
+/// 数组符号的**分配起点槽**（块内槽号连续，拷贝按块搬即可，与元素朝向无关）。
+/// `[N]u8` 的 `VBASE` 指向最后一个槽（最低地址），块起点 = VBASE - (nslots - 1)；
+/// 槽数组的 `VBASE` 就是块起点。
+fn fe_arr_whole_base(ctx: *mut usize, sym: usize) -> usize {
+    let vb = *(ctx + FE_CTX_VBASE + sym);
+    if (*(ctx + FE_CTX_U8SL + sym) == 1) {
+        return vb - (fe_arr_whole_nslots(ctx, sym) - 1);
+    }
+    return vb;
+}
+/// 供 sret 使用的**元素 0 原点槽**（与 `let NAME = f();` 那条的 psr3 同一算法）。
+fn fe_arr_whole_sret(ctx: *mut usize, sym: usize) -> usize {
+    if (*(ctx + FE_CTX_U8SL + sym) == 1) {
+        return *(ctx + FE_CTX_VBASE + sym);
+    }
+    return fe_arr_origin_slot(*(ctx + FE_CTX_VBASE + sym), *(ctx + FE_CTX_ARR + sym), 1);
+}
+/// 把 `src` 号数组符号的整个块拷到 `dst` 号数组符号（两者的形态必须先由调用方核对过）。
+fn fe_arr_whole_copy(code: *mut u8, c0: usize, ctx: *mut usize, dst: usize, src: usize) -> usize {
+    return fe_copy_slots(code, c0, fe_arr_whole_base(ctx, src), fe_arr_whole_base(ctx, dst),
+        fe_arr_whole_nslots(ctx, src));
+}
+
 fn fe_copy_slots(code: *mut u8, c0: usize, from_slot: usize, to_slot: usize, n: usize) -> usize {
     var c = c0;
     var k: usize = 0;
@@ -21180,8 +21218,38 @@ fn fe_struct_lit_fill(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: 
                 * err = true;
                 return c;
             }
+            // **数组字段的值是同形数组变量**（M3-288 x25519 切片）：`F2 { a: ra, b: rb }`。
+            // 与字面量同一槽块：整段 N 槽拷进字段自己的槽（来源的元素类型文本若登记过，
+            // 必须一致；布局不一致的形态继续走下面的字面量判据，给出既有具名诊断）。
             var vq0 = *pos;
             ce_skip_ws(src, &mut vq0);
+            if (vq0 < @len(src) and sc_tk_start(src, vq0)) {
+                let fvo = vq0;
+                let fva = sx_scan_ident(src, fvo);
+                var fvq = fva;
+                ce_skip_ws(src, &mut fvq);
+                if (fva > fvo and fvq < @len(src) and (src[fvq] == 44 or src[fvq] == 125)) {
+                    let fvs = fe_sym_find(so, sl, *ns, src, fvo, fva - fvo);
+                    if (fvs != usize_max() and *(ctx + FE_CTX_VKIND + fvs) == usize_max() and *(
+                        ctx + FE_CTX_ARR + fvs) == farr0 and *(ctx + FE_CTX_U8SL + fvs) == 0) {
+                        var fty_ok = true;
+                        let fetl = *(ctx + FE_CTX_ETL + fvs);
+                        if (fetl > 0 and (fetl != fel0 or not str_eq_at(src, *(ctx + FE_CTX_ETO
+                            + fvs), feo0, fel0))) {
+                            fty_ok = false;
+                        }
+                        if (fty_ok) {
+                            c = fe_copy_slots(code, c, fe_arr_whole_base(ctx, fvs), dsl0, farr0);
+                            * pos = fvq;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 44) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             if (vq0 >= @len(src) or src[vq0] != 91) {
                 fe_diag("selfexpr", "error[E0901]: 数组字段 `", src, fo0, fl0,
                     "` 的值必须是**类型化数组字面量** `[N]T{ … }`（--cc=self 按字段声明类型定槽布局，不做隐式推断）");
@@ -23345,9 +23413,82 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         writ9 = true;
                     }
                 }
+                // (c) `return CALL(…);`：被调方返回**同形定长数组**（M3-288 x25519 切片）。
+                // 临时槽块登记成它的 sret 目标（与 `let NAME = f();` 同一套原点算法），
+                // 调完再按 (b) 的同一序列搬到本函数的 sret 原点 —— 没有第二条发射路径。
+                if (not writ9 and sc_tk_start(src, qn)) {
+                    let qco = qn;
+                    let qca = sx_scan_ident(src, qco);
+                    var qcu8 = false;
+                    let qcn = fe_fn_ret_array(src, qco, qca - qco, &mut qcu8);
+                    var qcp = qca;
+                    ce_skip_ws(src, &mut qcp);
+                    if (qca > qco and qcp < @len(src) and src[qcp] == 40 and qcn == retn and
+                        fe_sym_find(so, sl, *ns, src, qco, qca - qco) == usize_max() and
+                        fe_fn_fallible(ctx, src, qco, qca - qco) != 1) {
+                        let qce = fe_call_end(src, qco);
+                        var qcend: usize = usize_max();
+                        if (qce != usize_max()) {
+                            qcend = qce;
+                            ce_skip_ws(src, &mut qcend);
+                        }
+                        if (qcend != usize_max() and qcend < @len(src) and (src[qcend] == 59 or
+                            src[qcend] == 125) and (qcu8 == (*(ctx + FE_CTX_RETU) != 0))) {
+                            let qms = if ((*(ctx + FE_CTX_RETU) != 0)) {
+                                (retn + 7) / 8
+                            } else {
+                                retn
+                            };
+                            let qtb = cg_slot_take(ctx, qms);
+                            if (qtb == usize_max()) {
+                                *err = true;
+                                return c;
+                            }
+                            // 临时块的 VBASE：字节紧凑 = 最后一格，槽数组 = 分配起点
+                            // 同上：`if` 作值先绑变量，再写进 ctx 槽（解引用写不收 if 链）
+                            let qvb = if ((*(ctx + FE_CTX_RETU) != 0)) {
+                                qtb + qms - 1
+                            } else {
+                                qtb
+                            };
+                            var qps: usize = qvb;
+                            if (*(ctx + FE_CTX_RETU) == 0) {
+                                qps = fe_arr_origin_slot(qtb, retn, 1);
+                            }
+                            * (ctx + FE_CTX_PSRET) = qps;
+                            * (ctx + FE_CTX_PSREG) = 1;
+                            qn = qco;
+                            c = fe_primary(code, c, src, &mut qn, err, so, sl, ns, f_off, f_len,
+                                f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                            * (ctx + FE_CTX_PSRET) = usize_max();
+                            if (*err) {
+                                return c;
+                            }
+                            var qk: usize = 0;
+                            if ((*(ctx + FE_CTX_RETU) != 0)) {
+                                c = cg_lea_rax(code, c, qvb); // rax = 临时块字节原点
+                                c = cg_ld_rdx(code, c, srstn); // rdx = 目标字节原点
+                                while (qk < retn) {
+                                    c = cg_mem32(code, c, 0, 0x8a, 1, 0, qk as u32); // mov cl,[rax+k]
+                                    c = cg_mem32(code, c, 0, 0x88, 1, 2, qk as u32); // mov [rdx+k],cl
+                                    qk += 1;
+                                }
+                            } else {
+                                c = cg_ld_rdx(code, c, srstn);
+                                while (qk < retn) {
+                                    c = cg_ld_q(code, c, qvb + (retn - 1 - qk));
+                                    c = cg_mem32(code, c, 0x48, 0x89, 0, 2, fe_arr_sret_disp(qk,
+                                        1));
+                                    qk += 1;
+                                }
+                            }
+                            writ9 = true;
+                        }
+                    }
+                }
                 if (not writ9) {
                     fe_diag("selfexpr", "error[E0901]: `-> [", src, *pos, 12,
-                        "…` 函数的 `return`：--cc=self 的定长数组返回只支持两种形态 —— `return [N]T{ 元素… };`（元素个数必须等于 N）与 `return <同长度的本地数组变量>;`；其它表达式（调用结果 / 切片 / 结构体数组）请先绑到本地数组再返回，或改返回标量");
+                        "…` 函数的 `return`：--cc=self 的定长数组返回支持三种形态 —— `return [N]T{ 元素… };`（元素个数必须等于 N）、`return <同长度的本地数组变量>;` 与 `return <返回同长度数组的不可失败调用>;`；其它表达式（切片 / 结构体数组）请先绑到本地数组变量再返回，或改返回标量");
                     * err = true;
                     return c;
                 }
@@ -29024,6 +29165,169 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     *pos += 1;
                 }
                 continue; // 值（rax）被丢弃：参考实现的表达式语句同样不保留它
+            }
+        }
+        // ------------------------------------------------------------------
+        // **数组整体值语句**（M3-288 x25519 切片；见 fe_arr_whole_* 一节的说明）：
+        //   var NAME = OTHER;          本地数组 := 另一个同形数组（此前**零诊断**中止）
+        //   NAME = OTHER;              同形数组整段拷贝
+        //   NAME = RECV.FIELD;         结构体数组字段整体读出
+        //   NAME = CALL(…);            返回 `[N]T` 的调用直接写进已有数组的槽块
+        // 判据全部来自符号表 / 函数签名：N 与元素形态对不上就**一律不接管**（交回通用通道，
+        // 由那里给出既有诊断），绝不把"整体值"按一个机器字搬走。
+        // ------------------------------------------------------------------
+        {
+            var ap0 = *pos;
+            let akw = fe_kw_decl(src, ap0);
+            var aislet = false;
+            if (akw != 0) {
+                aislet = true;
+                ap0 += akw;
+                ce_skip_ws(src, &mut ap0);
+            }
+            let avo = ap0;
+            let ava = sx_scan_ident(src, avo);
+            let avl = ava - avo;
+            var aq0 = ava;
+            fe_skip_type_annot(src, &mut aq0);
+            // 目标是**已有的标量元素数组变量**（赋值形态）；let 形态留给下面的声明分支
+            var aarr_sym: usize = usize_max();
+            var aassign = false; // 形状 = `NAME = …`（单 `=`，不是 `==`）
+            if (aq0 < @len(src) and src[aq0] == 61) {
+                aassign = aq0 + 1 >= @len(src) or src[aq0 + 1] != 61;
+            }
+            if (not aislet and aassign and avl > 0) {
+                let as0 = fe_sym_find(so, sl, *ns, src, avo, avl);
+                if (as0 != usize_max() and *(ctx + FE_CTX_ARR + as0) > 0 and *(ctx +
+                    FE_CTX_VKIND + as0) == usize_max()) {
+                    aarr_sym = as0;
+                }
+            }
+            // 赋值形态：目标锁定为数组才继续；let 形态：下面逐个判初始化式形状
+            if ((aarr_sym != usize_max() or aislet) and avl > 0 and aassign and aq0 < @len(src)
+                and src[aq0] == 61) {
+                aq0 += 1;
+                ce_skip_ws(src, &mut aq0);
+                var ahandled = false;
+                if (sc_tk_start(src, aq0)) {
+                    let aro = aq0;
+                    let ara = sx_scan_ident(src, aro);
+                    let arl = ara - aro;
+                    var arq = ara;
+                    ce_skip_ws(src, &mut arq);
+                    // ① 右值是**裸标识符**，且整条语句就是 `NAME = OTHER ;`
+                    if (arl > 0 and arq < @len(src) and src[arq] == 59) {
+                        let ars = fe_sym_find(so, sl, *ns, src, aro, arl);
+                        if (ars != usize_max() and *(ctx + FE_CTX_ARR + ars) > 0 and *(ctx +
+                            FE_CTX_VKIND + ars) == usize_max()) {
+                            if (aislet) {
+                                // var NAME = OTHER; —— 以 OTHER 的 N/元素形态登记新数组
+                                let an = fe_arr_whole_nslots(ctx, ars);
+                                let ab = cg_slot_take(ctx, an);
+                                if (ab == usize_max() or fe_sym_full(*ns)) {
+                                    *err = true;
+                                    return c;
+                                }
+                                // `if` 作值只能走 let/var 的赋值通道，**不能**放在解引用
+                                // 写（`*P = …`）的右值位置 —— 先绑进本地变量再写。
+                                var avb1: usize = ab;
+                                if (*(ctx + FE_CTX_U8SL + ars) == 1) {
+                                    avb1 = ab + an - 1;
+                                }
+                                let ai = *ns;
+                                * (so + ai) = avo;
+                                * (sl + ai) = avl;
+                                * (ctx + FE_CTX_VKIND + ai) = usize_max();
+                                * (ctx + FE_CTX_VBASE + ai) = avb1;
+                                * (ctx + FE_CTX_ARR + ai) = *(ctx + FE_CTX_ARR + ars);
+                                * (ctx + FE_CTX_U8SL + ai) = *(ctx + FE_CTX_U8SL + ars);
+                                * (ctx + FE_CTX_ELEM + ai) = *(ctx + FE_CTX_ELEM + ars);
+                                * (ctx + FE_CTX_AELEM + ai) = *(ctx + FE_CTX_AELEM + ars);
+                                * (ctx + FE_CTX_ETO + ai) = *(ctx + FE_CTX_ETO + ars);
+                                * (ctx + FE_CTX_ETL + ai) = *(ctx + FE_CTX_ETL + ars);
+                                * (ctx + FE_CTX_U64W + ai) = 0;
+                                * (ctx + FE_CTX_SW + ai) = 0;
+                                * ns += 1;
+                                c = fe_arr_whole_copy(code, c, ctx, ai, ars);
+                                * pos = arq + 1;
+                                ahandled = true;
+                            } else if (*(ctx + FE_CTX_ARR + ars) == *(ctx + FE_CTX_ARR +
+                                aarr_sym) and *(ctx + FE_CTX_U8SL + ars) == *(ctx + FE_CTX_U8SL +
+                                aarr_sym)) {
+                                c = fe_arr_whole_copy(code, c, ctx, aarr_sym, ars);
+                                * pos = arq + 1;
+                                ahandled = true;
+                            }
+                        }
+                    } else if (arl > 0 and arq < @len(src) and src[arq] == 46 and aarr_sym !=
+                        usize_max()) {
+                        // ② `NAME = RECV.FIELD ;` —— 结构体的**定长数组字段**整体读出
+                        var arq2 = arq + 1;
+                        ce_skip_ws(src, &mut arq2);
+                        let afo = arq2;
+                        let afa = sx_scan_ident(src, afo);
+                        var arq3 = afa;
+                        ce_skip_ws(src, &mut arq3);
+                        let ars2 = fe_sym_find(so, sl, *ns, src, aro, arl);
+                        if (afa > afo and arq3 < @len(src) and src[arq3] == 59 and ars2 !=
+                            usize_max()) {
+                            let avk = *(ctx + FE_CTX_VKIND + ars2);
+                            if (avk != usize_max() and avk != FE_VK_ENUMV and avk != FE_VK_SLICE
+                                and avk != FE_VK_REF and *(ctx + FE_CTX_ARR + ars2) == 0) {
+                                let afi = fe_ctx_find_field(ctx, avk, src, afo, afa - afo);
+                                if (afi != usize_max()) {
+                                    let afn = fe_fld_arr_len(ctx, src, avk, afi);
+                                    if (afn > 0 and afn == *(ctx + FE_CTX_ARR + aarr_sym) and *(
+                                        ctx + FE_CTX_U8SL + aarr_sym) == 0) {
+                                        let afb = *(ctx + FE_CTX_VBASE + ars2) + fe_fld_slot(ctx,
+                                            src, avk, afi);
+                                        c = fe_copy_slots(code, c, afb, fe_arr_whole_base(ctx,
+                                            aarr_sym), afn);
+                                        * pos = arq3 + 1;
+                                        ahandled = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (arl > 0 and arq < @len(src) and src[arq] == 40 and aarr_sym !=
+                        usize_max()) {
+                        // ③ `NAME = CALL(…) ;` —— 返回值直接写进已有数组的槽块
+                        var acu8 = false;
+                        let acn = fe_fn_ret_array(src, aro, arl, &mut acu8);
+                        if (acn != usize_max() and acn == *(ctx + FE_CTX_ARR + aarr_sym) and
+                            fe_sym_find(so, sl, *ns, src, aro, arl) == usize_max() and
+                            fe_fn_fallible(ctx, src, aro, arl) != 1) {
+                            let ace = fe_call_end(src, aro);
+                            var acq = usize_max();
+                            if (ace != usize_max()) {
+                                acq = ace;
+                                ce_skip_ws(src, &mut acq);
+                            }
+                            // `[N]u8` 的紧凑形态与本函数的元素形态一致才接管
+                            if (acq != usize_max() and acq < @len(src) and src[acq] == 59 and ((
+                                acu8 and *(ctx + FE_CTX_U8SL + aarr_sym) == 1) or (not acu8 and *(
+                                ctx + FE_CTX_U8SL + aarr_sym) == 0))) {
+                                *(ctx + FE_CTX_PSRET) = fe_arr_whole_sret(ctx, aarr_sym);
+                                * (ctx + FE_CTX_PSREG) = 1;
+                                * pos = aro;
+                                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                    f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                * (ctx + FE_CTX_PSRET) = usize_max();
+                                if (*err) {
+                                    return c;
+                                }
+                                ce_skip_ws(src, pos);
+                                if (ce_peek(src, *pos) == 59) {
+                                    *pos += 1;
+                                }
+                                ahandled = true;
+                            }
+                        }
+                    }
+                }
+                if (ahandled) {
+                    continue;
+                }
             }
         }
         // let NAME = expr ;   /   NAME = expr ;
@@ -36934,6 +37238,73 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         }
                     }
                 }
+                // **返回定长数组的调用作实参**（M3-288 x25519 切片）：`g(f(…))`。
+                // 与"结构体值但不是简单变量"分支同一做法：先把结果物化到临时槽块
+                // （登记成被调方的 sret 目标），再按"数组按地址传"发元素 0 地址
+                // （callee 序言按值拷）。必须是**整个实参**（后面紧跟 `,` 或 `)`），
+                // 且被调方不可失败（可失败调用的 tag 在 rdx，通道不同，不接管）。
+                if (not passed_struct and nargs < FE_MAX_ARGS and sc_tk_start(src, *pos)) {
+                    let avo = *pos;
+                    let ava = sx_scan_ident(src, avo);
+                    var avq = ava;
+                    ce_skip_ws(src, &mut avq);
+                    if (ava > avo and avq < @len(src) and src[avq] == 40) {
+                        var avu8 = false;
+                        let avn = fe_fn_ret_array(src, avo, ava - avo, &mut avu8);
+                        if (avn != usize_max() and fe_sym_find(so, sl, *ns, src, avo, ava - avo)
+                            == usize_max() and fe_fn_fallible(ctx, src, avo, ava - avo) != 1) {
+                            let ave = fe_call_end(src, avo);
+                            if (ave != usize_max()) {
+                                var avq2 = ave;
+                                ce_skip_ws(src, &mut avq2);
+                                if (avq2 < @len(src) and (src[avq2] == 44 or src[avq2] == 41)) {
+                                    let ams = if (avu8) {
+                                        (avn + 7) / 8
+                                    } else {
+                                        avn
+                                    };
+                                    let atb = cg_slot_take(ctx, ams);
+                                    if (atb == usize_max()) {
+                                        *err = true; // 槽预算越界（FE_MAX_SLOTS）
+                                        return c;
+                                    }
+                                    let avb = if (avu8) {
+                                        atb + ams - 1
+                                    } else {
+                                        atb
+                                    };
+                                    var aps: usize = avb;
+                                    if (not avu8) {
+                                        aps = fe_arr_origin_slot(atb, avn, 1);
+                                    }
+                                    * (ctx + FE_CTX_PSRET) = aps;
+                                    * (ctx + FE_CTX_PSREG) = 1;
+                                    * pos = avo;
+                                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                                        f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                                    * (ctx + FE_CTX_PSRET) = usize_max();
+                                    if (*err) {
+                                        return c;
+                                    }
+                                    c = cg_fslot(code, c, 0x48, 0x8d, 0, if (avu8) {
+                                            avb
+                                    } else {
+                                            fe_arr_origin_slot(atb, avn, 1)
+                                    }); // lea rax,[元素 0 原点]
+                                    c = cg_st_rax(code, c, abase + nargs);
+                                    * pos = avq2;
+                                    ce_skip_ws(src, pos);
+                                    if (ce_peek(src, *pos) == 44) {
+                                        *pos += 1;
+                                    }
+                                    nargs += 1;
+                                    nparg += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 // **结构体值但不是简单变量**（M3-291 本轮）：
                 //   * 结构体字面量 `take(P { n: 1 })`
                 //   * 返回结构体的调用 `take(mk(7))`
@@ -39282,6 +39653,215 @@ fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
     return stext;
 }
 
+// ---------------------------------------------------------------------------
+// `std.crypto` / `std.x25519`：**真源码**固定面（M3-288 x25519 切片）。
+// 与 `std.sort` 的合并同一原则 —— 只编译**参考实现自己的算法**，绝不在本后端里重写一份
+// 密码学（重写 = 两份实现，迟早静默不同）。区别在于粒度：
+//   * `std/crypto.z` 有 3268 行（SHA-256 / HMAC / base64 / `extern fn zrt_random_bytes` /
+//     `@panic` / `@alloc`），整条合并不是本片能编译的形状；所以这里按**函数名**从真实文件里
+//     **逐字节**切出 x25519 与其用例真正需要的三个函数（`crypto_hex_digit`、
+//     `crypto_hex_encode`、`crypto_constant_time_eq`）。切出来的文本就是参考实现的原文，
+//     一个字符都不改；文件里少了其中任何一个 ⇒ 具名 E0901（说明参考实现变了，要重新验证）。
+//     这三个函数之外的名字若被用到，仍然是"未定义符号"的具名诊断，绝不静默补全。
+//   * `std/x25519.z` 整份合并，只去掉**不参与程序语义**的部分：`#[test]` 自测函数
+//     （`z test` 才调用，`z build` 的程序里没有调用点）、`import` 声明头（依赖已由
+//     本切片接线）、以及 `crypto.` 限定符（与合并主源码时的模块名改写同一规则）。
+/// 从真实源码里切出一个顶层 `fn` 的完整文本区间（含 `pub` 前缀，不含前导 trivia）。
+/// 找不到 / 花括号不配对 ⇒ false。
+/// `std.crypto` 固定面三个函数的真实源码拼接缓冲（远小于 1 KiB/函数，留足余量）。
+const FE_CRYPTO_CAP: usize = 16384;
+/// `std/x25519.z` 去掉 `#[test]` 自测之后的真实源码缓冲（原文 ≈40 KiB）。
+const FE_X25519_CAP: usize = 131072;
+
+fn fe_std_fn_span(text: str, name: str, ostart: *mut usize, oend: *mut usize) -> bool {
+    let nl = @len(name);
+    var i: usize = 0;
+    while (i < @len(text)) {
+        let nz = ce_skip_noise_at(text, i);
+        if (nz != i) {
+            i = nz;
+            continue;
+        }
+        if (sc_tk_start(text, i)) {
+            var p = i;
+            if (fe_kw_word(text, p, "pub")) {
+                p += 3;
+                ce_skip_ws(text, &mut p);
+            }
+            if (fe_kw_word(text, p, "fn")) {
+                p += 2;
+                ce_skip_ws(text, &mut p);
+                let no = p;
+                let na = sx_scan_ident(text, no);
+                var b = na;
+                while (b < @len(text) and text[b] != 123 and text[b] != 59) {
+                    let nb = ce_skip_noise_at(text, b);
+                    if (nb != b) {
+                        b = nb;
+                        continue;
+                    }
+                    b += 1;
+                }
+                var e = b + 1;
+                if (b < @len(text) and text[b] == 123) {
+                    e = fe_skip_pair(text, b, 123, 125);
+                    if (e == usize_max()) {
+                        return false;
+                    }
+                }
+                if (na - no == nl and fe_slice_is(text, no, nl, name)) {
+                    *ostart = i;
+                    * oend = e;
+                    return true;
+                }
+                i = e;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// `std.crypto` 固定面：把三个函数的真实文本拼进 `out`。返回值 = 是否三个都找到了。
+fn fe_crypto_surface(text: str, out: *mut u8, outlen: *mut usize) -> bool {
+    var n: usize = 0;
+    var k: usize = 0;
+    while (k < 3) {
+        var nm: str = "crypto_hex_digit";
+        if (k == 1) {
+            let nm1: str = "crypto_hex_encode";
+            nm = nm1;
+        } else if (k == 2) {
+            let nm2: str = "crypto_constant_time_eq";
+            nm = nm2;
+        }
+        var s: usize = 0;
+        var e: usize = 0;
+        if (not fe_std_fn_span(text, nm, &mut s, &mut e)) {
+            fe_diag("selfexpr", "error[E0901]: std/crypto.z 里找不到固定面函数 `", nm, 0, @len(nm),
+                "`（--cc=self 的 std.crypto 固定面 = crypto_hex_digit / crypto_hex_encode / crypto_constant_time_eq 的真实源码；找不到说明参考实现改了，必须先重新验证再放开）");
+            return false;
+        }
+        n = fe_pb_push(out, n, text, s, e - s);
+        * (out + n) = 10;
+        n += 1;
+        * (out + n) = 10;
+        n += 1;
+        k += 1;
+    }
+    * outlen = n;
+    return true;
+}
+
+/// `std.x25519`：真实源码的**语义过滤**拷贝（去 `#[test]` 函数 / `import` 头 / `crypto.` 限定符）。
+/// 字符串字面量与行注释整段照抄，避免误伤里面的文本。
+fn fe_x25519_surface(text: str, out: *mut u8, outlen: *mut usize) -> bool {
+    var n: usize = 0;
+    var i: usize = 0;
+    var line_start = true;
+    while (i < @len(text)) {
+        let ch = text[i];
+        // 字符串字面量：原样拷贝（里面的 `crypto.` 不是限定调用）
+        if (ch == 34) {
+            *(out + n) = ch;
+            n += 1;
+            i += 1;
+            while (i < @len(text)) {
+                let c2 = text[i];
+                * (out + n) = c2;
+                n += 1;
+                i += 1;
+                if (c2 == 92 and i < @len(text)) {
+                    *(out + n) = text[i];
+                    n += 1;
+                    i += 1;
+                    continue;
+                }
+                if (c2 == 34) {
+                    break;
+                }
+            }
+            line_start = false;
+            continue;
+        }
+        // 行注释：原样拷贝（`#[test]` / `import` 字样在注释里不算）
+        if (ch == 47 and i + 1 < @len(text) and text[i + 1] == 47) {
+            while (i < @len(text) and not is_line_end(text[i])) {
+                *(out + n) = text[i];
+                n += 1;
+                i += 1;
+            }
+            continue;
+        }
+        if (line_start and ch == 32) {
+            *(out + n) = ch;
+            n += 1;
+            i += 1;
+            continue;
+        }
+        // `#[test]`：整个自测函数不进程序（`z build` 的程序里没有它的调用点）
+        if (line_start and ch == 35 and i + 7 <= @len(text) and fe_slice_is(text, i, 7,
+            "#[test]")) {
+            var b = i;
+            while (b < @len(text) and text[b] != 123) {
+                let nb = ce_skip_noise_at(text, b);
+                if (nb != b) {
+                    b = nb;
+                    continue;
+                }
+                b += 1;
+            }
+            if (b >= @len(text)) {
+                fe_diag("selfexpr", "error[E0901]: std/x25519.z 的 `#[test]` 函数没有函数体", text, i, 7,
+                    "");
+                return false;
+            }
+            let e = fe_skip_pair(text, b, 123, 125);
+            if (e == usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: std/x25519.z 的 `#[test]` 函数花括号不配对", text, i,
+                    7, "");
+                return false;
+            }
+            i = e;
+            line_start = true;
+            continue;
+        }
+        // `import …;`：依赖已由本切片接线（std.crypto 固定面 + std.obs_rt 内建映射）
+        if (line_start and fe_kw_word(text, i, "import")) {
+            var b = i;
+            while (b < @len(text) and text[b] != 59) {
+                b += 1;
+            }
+            i = b;
+            if (i < @len(text)) {
+                i += 1;
+            }
+            line_start = true;
+            continue;
+        }
+        // `crypto.` 限定符：与主源码的模块名改写同一规则（前面必须是标识符边界）
+        if (fe_slice_is(text, i, 7, "crypto.")) {
+            var at_bound = i == 0;
+            if (i > 0) {
+                let pc = text[i - 1];
+                at_bound = not ((pc >= 97 and pc <= 122) or (pc >= 65 and pc <= 90) or (pc >= 48
+                    and pc <= 57) or pc == 95);
+            }
+            if (at_bound) {
+                i += 7;
+                continue;
+            }
+        }
+        * (out + n) = ch;
+        n += 1;
+        i += 1;
+        line_start = is_line_end(ch);
+    }
+    * outlen = n;
+    return true;
+}
+
 fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mut usize) -> bool {
     if (@len(input_path) == 0) {
         fe_diag("selfexpr", "error[E0105]: cannot resolve `import std.", modname, 0, @len(
@@ -39372,6 +39952,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     var imoff = fe16();
     var imlen = fe16();
     var imn: usize = 0;
+    // std.crypto 固定面是否已注入（std.x25519 依赖它；只许注入一次，否则重定义）
+    var crypto_done = false;
     // 2) 逐个 import：解析 → 读文件 → 校验 → 拼到前面
     scan = 0;
     while (scan < @len(src)) {
@@ -39596,6 +40178,108 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
+            // **密码学切片（M3-288 x25519 本轮）**：`std.crypto` 与 `std.x25519` 都走
+            // **真源码**路线（见 fe_crypto_surface / fe_x25519_surface 一节的说明）：
+            // crypto 只切固定面三个函数，x25519 整份（去 `#[test]` 自测）。
+            // x25519.z 里调 `crypto.crypto_hex_encode`（x_hex_eq），所以导入 x25519 时
+            // 若 crypto 固定面还没注入就先注入；`crypto_done` 保证只注入一次（重复定义
+            // 会被 fe_dup_check 判成重名）。
+            if (std_sort == 0 and (fe_slice_is(src, no, nlen, "std.crypto") or fe_slice_is(src,
+                no, nlen, "std.x25519"))) {
+                // 两个名字都是 10 字节，必须按内容分（`std.crypto` / `std.x25519`）
+                let is_x = fe_slice_is(src, no, nlen, "std.x25519");
+                if (imn < FE_MAX_IMPORTS) {
+                    imoff[imn] = narea_len;
+                    imlen[imn] = nlen - 4;
+                    narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
+                    imn += 1;
+                }
+                var need_crypto = not is_x and not crypto_done;
+                if (is_x and not crypto_done) {
+                    need_crypto = true;
+                }
+                if (need_crypto) {
+                    var cok = true;
+                    let ctext = fe_std_self_text(input_path, "crypto", &mut cok);
+                    if (not cok) {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    var csurf_raw = mem.heap_alloc(FE_CRYPTO_CAP) catch |e| {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    };
+                    let csurf: *mut u8 = csurf_raw as *mut u8;
+                    var cslen: usize = 0;
+                    if (not fe_crypto_surface(ctext, csurf, &mut cslen)) {
+                        *ok = false;
+                        mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    if (tot + cslen + 1 > FE_MAX_SRC) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing the std.crypto surface",
+                            src, 0, 0, "");
+                        * ok = false;
+                        mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    tot = fe_pb_push(buf, tot, obs_rt.zrt_str_make(csurf, cslen), 0, cslen);
+                    * (buf + tot) = 10;
+                    tot += 1;
+                    mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
+                    crypto_done = true;
+                }
+                if (is_x) {
+                    var xok = true;
+                    let xtext = fe_std_self_text(input_path, "x25519", &mut xok);
+                    if (not xok) {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    var xsurf_raw = mem.heap_alloc(FE_X25519_CAP) catch |e| {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    };
+                    let xsurf: *mut u8 = xsurf_raw as *mut u8;
+                    var xslen: usize = 0;
+                    if (not fe_x25519_surface(xtext, xsurf, &mut xslen)) {
+                        *ok = false;
+                        mem.heap_free(xsurf_raw, FE_X25519_CAP);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    if (tot + xslen + 1 > FE_MAX_SRC) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing std.x25519",
+                            src, 0, 0, "");
+                        * ok = false;
+                        mem.heap_free(xsurf_raw, FE_X25519_CAP);
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    tot = fe_pb_push(buf, tot, obs_rt.zrt_str_make(xsurf, xslen), 0, xslen);
+                    * (buf + tot) = 10;
+                    tot += 1;
+                    mem.heap_free(xsurf_raw, FE_X25519_CAP);
+                }
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
             if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
@@ -39710,12 +40394,15 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
             // `std/serialize.z` 会出现**零诊断失败**（静默点未定位，以前被导入处拒绝挡住）。
             // 按铁律：先具名拒绝，等静默点定位后再放行。
             if (std_sort == 0 and fe_slice_is(src, no, nlen, "std.obs_rt")) {
-                fe_diag("selfexpr", "error[E0901]: `import ", src, no, nlen,
-                    "` —— `std.obs_rt` 的固定面（`zrt_str_make(ptr, len)`）已实现，但放行它会暴露 `std/serialize.z` 的零诊断失败（静默点未定位），所以这里先具名拒绝");
-                * ok = false;
-                mem.heap_free(narea_raw, FE_MAX_MSG);
-                mem.heap_free(buf_raw, FE_MAX_SRC);
-                return "";
+                // M3-288 x25519 切片：固定面 `zrt_str_make(ptr, len)` 早已在 fe_str_expr 里
+                // 实现（借用视图，不拷贝），这里的导入声明直接跳过（与 std.io 同形）。
+                // 此前拒绝的理由是「放行后 std/serialize.z 出现零诊断失败（静默点未定位）」。
+                // 本片的测量结论：当时唯一的零诊断点是 `var NAME = OTHER;`（数组整体值拷贝）
+                // 没有发射器，本片已补上该发射器并实测（探针 p1/p3/p4/p5/p6）。
+                // `std.serialize` 本身**不在**本片合并清单里（它不在语料的 import 面上），
+                // 用到它时仍走下面的 `std.*` 具名拒绝，不承诺能编。
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
             }
             // `import std.fs;`（M3-288）：同样是**固定面内置映射**，不合并 std/fs.z 的源码 ——
             // 那 134 行会带回 `extern fn` 与 `zrt_str_make` 等整套 C 运行时依赖，而自举路径

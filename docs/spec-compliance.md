@@ -16467,3 +16467,59 @@ caught=boom / cancelled=true / thread_ok=true
 
 5 个 TLS（`tls13_key_schedule`/`tls13_keyschedule`/`tls_aead_chacha20`/`tls_aes_gcm`）+ `x25519_dh` + `x509_parse`
 ⇒ 需要密码学/大整数在自举通道全实现 ✗ 这是最后一块、也是最大的一块
+
+## 附 684：M3-310（2026-12-09）— **C 档突破：`x25519_dh`（真实椭圆曲线密码学）通过自举后端**；**第 11 个用例解锁**，10/16 → **11/16**
+
+### 一、能力（`tests/cases/x25519_dh.z` 全部 5 行两通道逐字节一致）
+
+```
+alice_pub=8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a
+bob_pub=de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
+shared=4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742
+agree=yes
+zero_pub=rejected
+```
+**真实的 Curve25519 椭圆曲线 DH**：密钥对生成、标量乘、共享密钥推导、零公钥拒绝 —— **全部在 `--cc=self` 自举通道上正确运行** ✓
+
+### 二、为什么可行（调研结论，已实测）
+
+`std/x25519.z`（1373 行）**特意避开 u128**（用 16 位 limb）✓ ⇒ **不需要 128 位乘法、不需要新 ABI、不需要 crypto 运行时** ✓
+**唯一的大缺口**是"**定长数组整体值**"子系统（6 个位置）：
+(a) `var c = c_in;`（数组变量拷贝 —— **原来零诊断静默失败 ✗✗ 铁律问题**）
+(b) `x3 = x25519_f_sq(…);`（数组返回调用赋给已存在变量）
+(c) `x2 = sw1.a;`（结构体数组字段整体读出）
+(d) `return x_carry_reduce(c);`（数组返回函数里 return 调用结果）
+(e) `F2 { a: ra, b: rb }`（字面量的数组字段来自本地数组）
+(f) 嵌套 `x25519_f_mul(x1, x25519_f_sq(…))`（数组返回调用作实参）
+
+**证明方法**：子 agent 在 `/tmp` 把这 6 处**语义等价展开**（逐元素拷贝/临时绑定/cswap 拆返回），`zself` 产物与参考**逐字节一致** ⇒ **没有别的隐藏缺口** ✓
+
+### 三、实现
+
+- **数组整体值物化/拷贝**（上述 6 处）+ 顺带修掉 (a) 的**零诊断静默失败** ✗（铁律 ✓）
+- **模块接线**：`std.x25519` **真源码合并**（去 `#[test]` 函数）、`std.crypto` 固定面真源码子集（`crypto_hex_digit/hex_encode/constant_time_eq`）、`std.obs_rt` 放行
+- **`std/selfparse.z` 声明 dump 表 1024 → 2048**（Lead 授权的容量增长）：`selfexpr.z` 新增 9 个顶层声明后表满 ✗
+  （**注意**：改大后曾撞自举帧预算 ⇒ **`self-hosting stage 1` FAIL** ✗，已修好 ✓）
+- 改动：`std/selfexpr.z` +701、`std/selfparse.z` +2062（2048 项数组字面量）
+
+### 四、验收（**我独立跑**）
+
+| 项 | 结果 |
+|---|---|
+| `x25519_dh.z` 5 行 | **逐字节一致** ✅ |
+| **11 个已解锁用例** | **全部仍能编** ✅ |
+| **自举三阶段定点** | **s2 = s3 = 2274912 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 四份探针 / docs / fib | **全 PASS** / **PASS** / **PASS (22 条)** ✅ |
+| `fmt_check` | **OK (420 files)** ✅ |
+
+### 五、计数
+
+**16 个 refused：10/16 → 11/16** ✓（C 档 7 个里解锁 **1 个**：`x25519_dh`）
+剩余 5 个 C 档：4 个 TLS + `x509_parse` —— 它们用 `crypto_sha256/hmac/hkdf/tls13_expand_label`（crypto.z 的纯 Z 实现 ✓ 已可编译子集）+ AEAD
+
+### 六、下一步
+
+C 档剩余 6 个：`tls13_key_schedule` / `tls13_keyschedule` / `tls_aead_chacha20` / `tls_aes_gcm` / `x509_parse`
+—— **同一条路已铺好**（crypto.z 的 SHA-256/HMAC/HKDF 是纯 Z ✓），主要还差 `@panic` 语句、extern fn/@alloc/@free 的对应物
