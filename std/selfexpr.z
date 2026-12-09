@@ -5291,8 +5291,18 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         }
                     }
                     if (pw2 > 0) {
-                        *(ctx + FE_CTX_VKIND + nsym - 1) = FE_VK_HPTR;
-                        * (ctx + FE_CTX_ELEM + nsym - 1) = pw2;
+                        // **指针的表示按"字节紧凑 vs 帧槽"分开**（TLS 切片实测）：
+                        //   * `u8` / `usize`（以及 8 字节标量）指针仍走 HPTR：
+                        //     `[N]u8` 是字节紧凑缓冲，`usize` 的槽宽也正好 8；
+                        //   * `u16/u32` 指针**不要**标 HPTR：本后端的 `[N]u32` 是
+                        //     每元素一格（8 字节）的帧数组，HPTR 会按 4 字节步长算地址，
+                        //     结果只写坏前几个元素、后面的保持初值 —— crypto_sha256
+                        //     的 `state[4..7]` 因此不变。它们走既有的「帧槽指针」
+                        //     通道（一个标量地址值，元素步长 8），逐元素读写仍正确。
+                        if (pw2 == 1 or pw2 == 8) {
+                            *(ctx + FE_CTX_VKIND + nsym - 1) = FE_VK_HPTR;
+                            * (ctx + FE_CTX_ELEM + nsym - 1) = pw2;
+                        }
                         pos = zp;
                         while (pos < @len(src) and ce_peek(src, pos) != 44 and ce_peek(src, pos)
                             != 41) {
@@ -6209,10 +6219,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     bp0 += 1;
                 }
                 if (bwf) {
-                    fe_diag("selfexpr", "error[E0901]: 字节紧凑元素数组按值传参 `", src, ty_p, ty_e - ty_p,
-                        "`：--cc=self 的数组形参复制按【每元素一个 8 字节槽】实现，而 `[N]u8` / `[N]i8` 在帧里是字节紧凑布局（元素共用槽），逐槽拷贝会读越界并给出**静默错值**，因此这里按名拒绝。请改用 `[]u8` 切片形参，或在调用点先把数组逐元素复制进 `[N]usize`");
-                    err = true;
-                    break;
+                    // **字节紧凑数组按值传参**（TLS 切片本轮 + M3-288 gcm 修正）：
+                    // ABI 统一为「调用方传元素 0 的**字节地址**，被调方按**字节紧凑**布局接收」
+                    // —— 与本地 `[N]u8`（`U8SL=1`、`VBASE` = 字节原点）**完全同形**。
+                    // 上一轮把形参存成"一元素一格"，而读/写/`&st[0]`/再传给下一层全都按
+                    // 字节紧凑走 ⇒ 形参 → 实参的**嵌套传参**读到的就是相邻槽的低位字节
+                    // （实测 `st = 1,0,…,0,2,0,…`，参考给 `1,2,…,15,16` —— 静默错值 ✗✗）。
+                    // 现在形参本身登记成字节紧凑：槽预算 = ceil(N/8)、`VBASE` = 字节原点、
+                    // `U8SL = 1`，序言按 qword 整段拷 `ceil(N/8)` 个槽（调用方那里是连续
+                    // 字节，尾部不足 8 字节的多读部分**永不使用**）。形参与本地数组从此
+                    // 同一布局：下标、`&st[0] as *mut u8`、`var y = st;`、再传给下一层
+                    // 全部走既有（已验证）的本地数组通道，不再有第二套 ABI。
                 }
                 var nfp2: usize = 1;
                 if (psi != usize_max()) {
@@ -6224,7 +6241,12 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     }
                     nfp2 = *(ctx + FE_CTX_ST_NF + psi);
                 }
-                let ntot = na * nfp2;
+                let ntot = if (bwf) {
+                    // 字节紧凑：`[N]u8` 占 ceil(N/8) 格（不是 N 格）
+                    (na + 7) / 8
+                } else {
+                    na * nfp2
+                };
                 // 槽预算：数组形参的 N*元素槽全部落进帧槽 → 超出即显式拒绝（不生成半对代码）
                 if (ntot == 0 or not cg_slot_mark(ctx, base + ntot)) {
                     err = true;
@@ -6235,7 +6257,16 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 } else {
                     usize_max()
                 };
-                * (ctx + FE_CTX_VBASE + pidx) = base;
+                // 字节紧凑形参的 `VBASE` = **字节原点**（块内最后一个槽 = 最低地址），
+                // 与本地 `[N]u8` 声明处的登记（`VBASE = base + nslots - 1`）完全一致。
+                * (ctx + FE_CTX_VBASE + pidx) = if (bwf) {
+                    base + ntot - 1
+                } else {
+                    base
+                };
+                if (bwf) {
+                    *(ctx + FE_CTX_U8SL + pidx) = 1;
+                }
                 * (ctx + FE_CTX_ARR + pidx) = na;
                 // **元素类型码 / 元素类型片段**（`fn f(a: [N]f64)`）：`a[0] > a[1]`、
                 // `a[0] as i64`、`for x in a`（**没有**浮点字面量可依的形态）要判 f64
@@ -6253,11 +6284,24 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     * (ctx + FE_CTX_AELEM + pidx) = fe_ty_code(src, ty_p, ty_e - ty_p);
                 }
                 var ak: usize = 0;
-                while (ak < ntot) {
+                if (bwf) {
+                    // 调用方给的是**连续字节**（元素 0 在低地址）：按 qword 整段搬
+                    // ceil(N/8) 个槽 —— 与本地数组的槽布局逐字节相同。
                     // 源偏移 / 目标槽号一律走 fe_arr_src_disp / fe_arr_blk（Step 2 在那里翻转）
-                    c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), fe_arr_src_disp(ak));
-                    c = cg_st_q(code, c, fe_arr_blk(base, ntot, ak));
-                    ak += 1;
+                    while (ak < ntot) {
+                        c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), fe_arr_src_disp(
+                            ak));
+                        c = cg_st_q(code, c, fe_arr_blk(base, ntot, ak));
+                        ak += 1;
+                    }
+                } else {
+                    while (ak < ntot) {
+                        // 源偏移 / 目标槽号一律走 fe_arr_src_disp / fe_arr_blk（Step 2 在那里翻转）
+                        c = cg_mem32(code, c, 0x48, 0x8b, 0, cg_arg_reg(preg), fe_arr_src_disp(
+                            ak));
+                        c = cg_st_q(code, c, fe_arr_blk(base, ntot, ak));
+                        ak += 1;
+                    }
                 }
             } else {
                 // 槽只在"没有常驻寄存器"时分配（下一次赋值在下面按 ra_reg 决定）。
@@ -29657,6 +29701,22 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             return c;
         }
         if (vl == 0) {
+            // **`@panic("…")` 作为独立语句**：语句分派器原先只认标识符/专用前缀，
+            // 而 `@` 内建只挂在 `fe_primary` 的表达式入口上 —— crypto_oom 的
+            // `@panic("std.crypto: allocation failed");` 会落到"非标识符开头"。
+            // 这里把它交给同一个 `fe_primary`（语义/字节序列只有一份），再吃掉 `;`。
+            if (ce_peek(src, *pos) == 64 and kw_at(src, *pos, "@panic")) {
+                c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                    nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return c;
+                }
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                continue;
+            }
             // **静默点（M3-288 自查）**：语句不以标识符开头，且上面的专用前缀分支
             // （裸指针写 `*P …`、`try`、可失败调用语句、方法调用…）都没认领它。
             // 以前这里只置 err —— 用户只看到 `calc: no output produced`，
@@ -30156,16 +30216,17 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // 元素宽度不是 8 的窄指针（`(&mut tbl[0]) as *mut u16`）显式拒绝：
                     // 帧槽数组的元素在帧里各占 8 字节，按 2 字节步长访问必然错位。
                     let fam0 = fe_cast_frame_arr(src, wstart, *pos, so, sl, *ns, ctx);
+                    // **只有 1 字节 / 8 字节指针走 HPTR**（TLS 切片实测）：
+                    // `[N]u8` 字节紧凑、`[*]usize` 的元素槽宽 8，HPTR 的字节/8 字节步长都对；
+                    // `[N]u32` / `[N]u16` 在帧里是**一元素一格**，HPTR 的 4/2 字节步长会
+                    // 只覆盖前几个槽（crypto_sha256 的 state[4..7] 保持初值就是它）。
+                    // 让它们保持普通标量地址值，走「帧槽指针」通道（元素步长 8）。
                     if (fam0 == 1) {
-                        if (cw0 != 8) {
-                            fe_diag("selfexpr",
-                                "error[E0901]: 帧数组取址转窄指针 `(&NAME[i]) as *mut T`: ", src, wstart, *pos
-                                - wstart,
-                                "：帧槽数组的元素各占**一个 8 字节槽**（只有 `[N]u8` 是字节紧凑的），所以只能按 8 字节元素访问；把 T 换成 8 字节类型（`*mut usize` / `*mut u64`），或先用下标读进局部标量");
-                            * err = true;
-                            return c;
+                        if (cw0 == 1 or cw0 == 8) {
+                            init_hptr = true;
+                            init_w = cw0;
                         }
-                    } else {
+                    } else if (cw0 == 1 or cw0 == 8) {
                         init_hptr = true;
                         init_w = cw0;
                     }
@@ -30218,7 +30279,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 }
             }
         }
-        if (ann_pw != 0 and not opt_ann) {
+        // 与实参/转换两处同一判据：只有 1/8 字节指针走 HPTR；`*mut u32` 等窄指针
+        // 保持普通地址值，走帧槽指针（元素步长 8）—— 与 `[N]u32` 的实际布局一致。
+        if ((ann_pw == 1 or ann_pw == 8) and not opt_ann) {
             init_hptr = true;
             init_w = ann_pw;
         }
@@ -34675,9 +34738,11 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         kind = 8;
     } else if (fe_ident_is(src, cno, cnl, "zrt_chan_op")) {
         kind = 9;
+    } else if (fe_ident_is(src, cno, cnl, "zrt_random_bytes")) {
+        kind = 10;
     } else {
         fe_diag("selfexpr", "error[E0901]: 未实现的 `zrt_` 内建 `", src, cno, cnl,
-            "`：--cc=self 的并发固定面只有 zrt_atomic_i32_{add,sub,load,store,xchg,cas}、zrt_check_cancelled、zrt_thread_id");
+            "`：--cc=self 的固定面只有 zrt_atomic_i32_{add,sub,load,store,xchg,cas}、zrt_check_cancelled、zrt_thread_id、zrt_chan_op、zrt_random_bytes");
         * err = true;
         return c;
     }
@@ -34861,12 +34926,89 @@ fn fe_zrt_call(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bo
         put32le(code, c + 1, 186);
         c += 5;
         c = cg_b2(code, c, 0x0f, 0x05); // syscall
-    } else {
+    } else if (kind == 9) {
         // 通道 op：所有 syscall 直连/lock RMW 的机器码在 fe_chan_op（唯一发射点）。
         c = fe_chan_op(code, c, ctx, abase, err);
         if (*err) {
             return c;
         }
+    } else {
+        // **`zrt_random_bytes(buf, len)`**（std.crypto 的 CSPRNG 底座）：Linux
+        // `getrandom`（syscall 318）循环填满。语义对齐 runtime/zrt.c:4289：
+        //   * `len == 0` → 0（成功，不碰缓冲）；
+        //   * `buf == NULL && len > 0` → -4017（ZRT_ERR_RAND_INVALID）；
+        //   * getrandom 失败 / 短读后再失败 → -4016（ZRT_ERR_RAND_IO）。
+        // 返回值是 **i32 位型**（crypto_secure_random 只比较 0/-4016/-4017），
+        // 统一把 64 位 rax 写成对应的符号扩展值，避免调用方按 64 位比较时错。
+        c = cg_fslot(code, c, 0x48, 0x8b, 7, abase); // mov rdi,[rbp-buf]
+        c = cg_fslot(code, c, 0x48, 0x8b, 6, abase + 1); // mov rsi,[rbp-len]
+        * (code + c) = 0x48; // test rsi,rsi
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xf6;
+        c += 3;
+        * (code + c) = 0x74; // jz okay（len == 0）
+        let jz_ok = c + 1;
+        * (code + (c + 1)) = 0;
+        c += 2;
+        * (code + c) = 0x48; // test rdi,rdi
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xff;
+        c += 3;
+        * (code + c) = 0x74; // jz bad（buf == NULL 且 len > 0）
+        let jz_bad = c + 1;
+        * (code + (c + 1)) = 0;
+        c += 2;
+        let rloop = c;
+        * (code + c) = 0xb8; // mov eax,318（SYS_getrandom）
+        put32le(code, c + 1, 318);
+        c += 5;
+        * (code + c) = 0x31; // xor edx,edx（flags = 0）
+        * (code + (c + 1)) = 0xd2;
+        c += 2;
+        c = cg_b2(code, c, 0x0f, 0x05); // syscall
+        * (code + c) = 0x48; // test rax,rax
+        * (code + (c + 1)) = 0x85;
+        * (code + (c + 2)) = 0xc0;
+        c += 3;
+        * (code + c) = 0x78; // js ioerr（负值 = -errno）
+        let js_io = c + 1;
+        * (code + (c + 1)) = 0;
+        c += 2;
+        c = cg_b3(code, c, 0x48, 0x01, 0xc7); // add rdi,rax（已填）
+        c = cg_b3(code, c, 0x48, 0x29, 0xc6); // sub rsi,rax（剩余）
+        * (code + c) = 0x75; // jnz loop
+        * (code + (c + 1)) = ((rloop as i64) - ((c + 2) as i64)) as u8;
+        c += 2;
+        // okay：成功 0
+        * (code + jz_ok) = ((c as i64) - ((jz_ok + 1) as i64)) as u8;
+        * (code + c) = 0x31; // xor eax,eax
+        * (code + (c + 1)) = 0xc0;
+        c += 2;
+        * (code + c) = 0xeb; // jmp end
+        let j_end = c + 1;
+        * (code + (c + 1)) = 0;
+        c += 2;
+        // bad：-4017
+        * (code + jz_bad) = ((c as i64) - ((jz_bad + 1) as i64)) as u8;
+        * (code + c) = 0x48; // mov rax,-4017
+        * (code + (c + 1)) = 0xc7;
+        * (code + (c + 2)) = 0xc0;
+        put32le(code, c + 3, 0xfffff04f);
+        c += 7;
+        * (code + c) = 0xeb; // jmp end
+        let j_end2 = c + 1;
+        * (code + (c + 1)) = 0;
+        c += 2;
+        // ioerr：-4016
+        * (code + js_io) = ((c as i64) - ((js_io + 1) as i64)) as u8;
+        * (code + c) = 0x48; // mov rax,-4016
+        * (code + (c + 1)) = 0xc7;
+        * (code + (c + 2)) = 0xc0;
+        put32le(code, c + 3, 0xfffff050);
+        c += 7;
+        // end
+        * (code + j_end) = ((c as i64) - ((j_end + 1) as i64)) as u8;
+        * (code + j_end2) = ((c as i64) - ((j_end2 + 1) as i64)) as u8;
     }
     if (not cg_slot_mark(ctx, abase)) {
         *err = true;
@@ -35382,6 +35524,59 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         return cg_imm64(code, c0, (*(crp + CT_RES_V)) as i64);
     }
     let ch = ce_peek(src, *pos);
+    // **`@panic("…")`**（M3-288 TLS 切片）：参考实现的 `@panic` 往 **stderr** 写
+    // `z panic: <msg>\n` 然后以 134 退出（runtime/zrt.c 的 `zrt_panic`）。这里不引入
+    // 第二套运行时：直接把解码后的消息拼进数据段，再用既有的 `cg_panic_seq`
+    // （write(2) + exit_group(134)）发出 —— 与除零/空解包陷阱**同一条**序列。
+    // 固定面只接受**字符串字面量**实参（被合并的 std/crypto.z 只有这一种形态）；
+    // 其它实参显式拒绝，绝不在运行期拼一个可能算错的消息。
+    if (ch == 64 and kw_at(src, *pos, "@panic")) {
+        let pn0 = *pos;
+        * pos += 6;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 40) {
+            fe_diag("selfexpr", "error[E0901]: `@panic` 的实参表", src, pn0, 6,
+                "：固定面只支持 `@panic(\"字符串字面量\")`");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 34) {
+            fe_diag("selfexpr", "error[E0901]: `@panic` 的实参", src, pn0, 6,
+                "：--cc=self 只支持字符串**字面量**（参考实现的 zrt_panic 需要完整的 str；本后端不把运行期拼接的消息送进陷阱）");
+            * err = true;
+            return c0;
+        }
+        let data2 = (*(ctx + FE_CTX_DATA_PTR)) as *mut u8;
+        var terr2 = false;
+        let pfx_ds = fe_data_text(data2, ctx, "z panic: ", &mut terr2);
+        if (terr2) {
+            *err = true;
+            return c0;
+        }
+        var pdl: usize = 0;
+        let pmsg_ds = fe_str_lit(data2, ctx, src, pos, &mut pdl, err);
+        if (*err) {
+            return c0;
+        }
+        let pnl_ds = fe_data_text(data2, ctx, "\n", &mut terr2);
+        if (terr2) {
+            *err = true;
+            return c0;
+        }
+        ce_skip_ws(src, pos);
+        if (ce_peek(src, *pos) != 41) {
+            fe_diag("selfexpr", "error[E0901]: `@panic` 的实参表", src, *pos, 1, "：字符串字面量之后期望 `)`");
+            * err = true;
+            return c0;
+        }
+        * pos += 1;
+        // prefix 与 literal 在数据段里**连续**（fe_data_text/fe_str_lit 都用同一个游标），
+        // 所以一次 write 就能发出完整一行；长度 = 前缀 + 解码后字面量 + 换行。
+        let ptotal = (pmsg_ds - pfx_ds) + pdl + (pnl_ds - pmsg_ds - pdl) + 1;
+        return cg_panic_seq(code, c0, ctx, pfx_ds, ptotal, err);
+    }
     // **`@now_ns()`：CLOCK_MONOTONIC 纳秒**（M3-288 第 229 轮）。这是 Z 里**唯一**能
     // 读到时间的手段（Z 没有 syscall 原语、也不链接外部符号），门禁与后端自测都要用它。
     // 参考通道把它映射到运行时的 `zrt_now_ns()`（`runtime/zrt.c`，已提交）；
@@ -39653,6 +39848,34 @@ fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
     return stext;
 }
 
+/// 读一个 std 模块并做真源码过滤，返回**借用视图**（缓冲故意不释放：调用方把它拼进
+/// `FE_MAX_SRC` 后进程继续，与 `fe_merge_imports` 的既有做法一致）。
+fn fe_std_real_source(input_path: str, name: str, cap: usize, ok: *mut bool) -> str {
+    *ok = true;
+    let text = fe_std_self_text(input_path, name, ok);
+    if (not *ok) {
+        return "";
+    }
+    var raw = mem.heap_alloc(cap) catch |e| {
+        *ok = false;
+        return "";
+    };
+    let out: *mut u8 = raw as *mut u8;
+    var olen: usize = 0;
+    // 这些模块里的 `@alloc`/`@free` 已改写成 `mem.heap_alloc`/`mem.heap_free`，
+    // 而固定面映射只在源码里出现 `import std.mem;` 时生效（与主文件的判据完全一致）。
+    // 模块源码本身不一定 import std.mem，所以这里补一行声明；它只影响内置映射开关，
+    // 不会再次触发模块解析（顶层循环跳过 import 声明）。
+    let pre: str = "import std.mem;\n";
+    olen = fe_pb_push(out, olen, pre, 0, @len(pre));
+    if (not fe_std_real_surface(text, out, cap, &mut olen)) {
+        *ok = false;
+        mem.heap_free(raw, cap);
+        return "";
+    }
+    return obs_rt.zrt_str_make(out, olen);
+}
+
 // ---------------------------------------------------------------------------
 // `std.crypto` / `std.x25519`：**真源码**固定面（M3-288 x25519 切片）。
 // 与 `std.sort` 的合并同一原则 —— 只编译**参考实现自己的算法**，绝不在本后端里重写一份
@@ -39668,10 +39891,15 @@ fn fe_std_self_text(input_path: str, name: str, ok: *mut bool) -> str {
 //     本切片接线）、以及 `crypto.` 限定符（与合并主源码时的模块名改写同一规则）。
 /// 从真实源码里切出一个顶层 `fn` 的完整文本区间（含 `pub` 前缀，不含前导 trivia）。
 /// 找不到 / 花括号不配对 ⇒ false。
-/// `std.crypto` 固定面三个函数的真实源码拼接缓冲（远小于 1 KiB/函数，留足余量）。
-const FE_CRYPTO_CAP: usize = 16384;
-/// `std/x25519.z` 去掉 `#[test]` 自测之后的真实源码缓冲（原文 ≈40 KiB）。
+/// 真源码过滤后的缓冲：`std/crypto.z` 原文 ≈60 KiB；过滤会去掉 `#[test]`，但
+/// `@alloc` → `mem.heap_alloc` 会让每个调用点变长，这里给 4 倍余量。
+const FE_CRYPTO_CAP: usize = 262144;
+/// `std/x25519.z` 去掉 `#[test]` 自测之后的真实源码缓冲（原文 ≈25 KiB）。
 const FE_X25519_CAP: usize = 131072;
+/// `std/tls.z` 原文 ≈67 KiB。
+const FE_TLS_CAP: usize = 262144;
+/// `std/tls13.z` 原文 ≈42 KiB。
+const FE_TLS13_CAP: usize = 196608;
 
 fn fe_std_fn_span(text: str, name: str, ostart: *mut usize, oend: *mut usize) -> bool {
     let nl = @len(name);
@@ -39723,40 +39951,242 @@ fn fe_std_fn_span(text: str, name: str, ostart: *mut usize, oend: *mut usize) ->
     return false;
 }
 
-/// `std.crypto` 固定面：把三个函数的真实文本拼进 `out`。返回值 = 是否三个都找到了。
-fn fe_crypto_surface(text: str, out: *mut u8, outlen: *mut usize) -> bool {
-    var n: usize = 0;
-    var k: usize = 0;
-    while (k < 3) {
-        var nm: str = "crypto_hex_digit";
-        if (k == 1) {
-            let nm1: str = "crypto_hex_encode";
-            nm = nm1;
-        } else if (k == 2) {
-            let nm2: str = "crypto_constant_time_eq";
-            nm = nm2;
+/// 真源码过滤器的单字节写出（容量越界返回 `usize_max()`，调用方具名失败）。
+fn fe_std_real_put(out: *mut u8, n: usize, cap: usize, ch: u8) -> usize {
+    if (n >= cap) {
+        return usize_max();
+    }
+    * (out + n) = ch;
+    return n + 1;
+}
+
+/// **`std.crypto` / `std.x25519` / `std.tls` / `std.tls13` 共用**的真源码过滤：
+///   * 去掉 `#[test]` 自测函数（`z build` 的程序里没有调用点）；
+///   * 去掉 `import …;` 声明（依赖由 `fe_merge_imports` 统一接线）；
+///   * 去掉 `crypto.` / `tls.` / `tls13.` 限定符（合并后只有裸名）；
+///   * `@alloc(n)` → `mem.heap_alloc(n)`、`@free(p, n)` → `mem.heap_free(p, n)`：
+///     两者是**同一个语义**（std/mem.z 的 `heap_alloc`/`heap_free` 就是 `@alloc`/`@free`
+///     的薄包装），后端已有 mmap/munmap 发射器；保留 `@alloc` 反而没有产生式；
+///   * `@panic("…")` 不改写：后端已按参考语义发 stderr + exit(134)。
+/// 字符串字面量与注释整段照抄（里面的 `crypto.` / `@alloc` 不是代码）。
+fn fe_std_real_surface(text: str, out: *mut u8, cap: usize, outlen: *mut usize) -> bool {
+    var n: usize = *outlen;
+    var i: usize = 0;
+    var line_start = true;
+    while (i < @len(text)) {
+        let ch = text[i];
+        // 字符串字面量：原样拷贝（转义后的下一个字节一起拷）
+        if (ch == 34) {
+            var st = fe_std_real_put(out, n, cap, ch);
+            if (st == usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: std 真源码过滤器缓冲不足（字符串字面量）", text, i, 1,
+                    "：这是后端的定宽缓冲，不是语言限制；请调大对应模块的 FE_*_CAP");
+                return false;
+            }
+            n = st;
+            i += 1;
+            while (i < @len(text)) {
+                let c2 = text[i];
+                st = fe_std_real_put(out, n, cap, c2);
+                if (st == usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: std 真源码过滤器缓冲不足（字符串字面量）", text, i, 1,
+                        "：这是后端的定宽缓冲，不是语言限制；请调大对应模块的 FE_*_CAP");
+                    return false;
+                }
+                n = st;
+                i += 1;
+                if (c2 == 92 and i < @len(text)) {
+                    st = fe_std_real_put(out, n, cap, text[i]);
+                    if (st == usize_max()) {
+                        fe_diag("selfexpr", "error[E0901]: std 真源码过滤器缓冲不足（字符串字面量转义）", text, i, 1,
+                            "：这是后端的定宽缓冲，不是语言限制；请调大对应模块的 FE_*_CAP");
+                        return false;
+                    }
+                    n = st;
+                    i += 1;
+                    continue;
+                }
+                if (c2 == 34) {
+                    break;
+                }
+            }
+            line_start = false;
+            continue;
         }
-        var s: usize = 0;
-        var e: usize = 0;
-        if (not fe_std_fn_span(text, nm, &mut s, &mut e)) {
-            fe_diag("selfexpr", "error[E0901]: std/crypto.z 里找不到固定面函数 `", nm, 0, @len(nm),
-                "`（--cc=self 的 std.crypto 固定面 = crypto_hex_digit / crypto_hex_encode / crypto_constant_time_eq 的真实源码；找不到说明参考实现改了，必须先重新验证再放开）");
+        // 行注释：原样拷贝（`#[test]` / `import` 字样在注释里不算）
+        if (ch == 47 and i + 1 < @len(text) and text[i + 1] == 47) {
+            while (i < @len(text) and not is_line_end(text[i])) {
+                let sn = fe_std_real_put(out, n, cap, text[i]);
+                if (sn == usize_max()) {
+                    fe_diag("selfexpr", "error[E0901]: std 真源码过滤器缓冲不足（注释）", text, i, 1,
+                        "：这是后端的定宽缓冲，不是语言限制；请调大对应模块的 FE_*_CAP");
+                    return false;
+                }
+                n = sn;
+                i += 1;
+            }
+            continue;
+        }
+        if (line_start and ch == 32) {
+            n = fe_std_real_put(out, n, cap, ch);
+            if (n == usize_max()) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        // `#[test]`：整个自测函数不进程序
+        if (line_start and ch == 35 and i + 7 <= @len(text) and fe_slice_is(text, i, 7,
+            "#[test]")) {
+            var b = i;
+            while (b < @len(text) and text[b] != 123) {
+                let nb = ce_skip_noise_at(text, b);
+                if (nb != b) {
+                    b = nb;
+                    continue;
+                }
+                b += 1;
+            }
+            if (b >= @len(text)) {
+                fe_diag("selfexpr", "error[E0901]: std 源码里的 `#[test]` 函数没有函数体", text, i, 7, "");
+                return false;
+            }
+            let e = fe_skip_pair(text, b, 123, 125);
+            if (e == usize_max()) {
+                fe_diag("selfexpr", "error[E0901]: std 源码里的 `#[test]` 函数花括号不配对", text, i, 7, "");
+                return false;
+            }
+            i = e;
+            line_start = true;
+            continue;
+        }
+        // `import …;`：依赖已由本切片接线
+        if (line_start and fe_kw_word(text, i, "import")) {
+            var b = i;
+            while (b < @len(text) and text[b] != 59) {
+                b += 1;
+            }
+            i = b;
+            if (i < @len(text)) {
+                i += 1;
+            }
+            line_start = true;
+            continue;
+        }
+        // `extern fn …;`：本后端不链接外部符号。std/crypto.z 的唯一一条是
+        // `zrt_random_bytes`，它已由 `fe_zrt_call` 的 getrandom 内建实现 ——
+        // 声明本身不发码，但留着会让 "zrt_* 内建" 的判据误以为源码里有同名函数，
+        // 于是落到普通调用回填并报"找不到被调方"。这里整条去掉。
+        if (line_start and fe_kw_word(text, i, "extern")) {
+            var ex = i;
+            while (ex < @len(text) and text[ex] != 59) {
+                ex += 1;
+            }
+            i = ex;
+            if (i < @len(text)) {
+                i += 1;
+            }
+            line_start = true;
+            continue;
+        }
+        // 无绑定的 `catch { … }` 与 `catch |e| { … }` 在错误值被丢弃时语义相同；
+        // 后端只有后者的发射器，所以这里补上**局部 handler 作用域里未使用**的 `e`。
+        // 这只改被合并的 std 源码，不改主文件，也不改变错误传播路径。
+        if (fe_kw_word(text, i, "catch")) {
+            var cb = i + 5;
+            ce_skip_ws(text, &mut cb);
+            if (cb < @len(text) and text[cb] == 123) {
+                let repl3: str = "catch |e| ";
+                var k3: usize = 0;
+                while (k3 < @len(repl3)) {
+                    n = fe_std_real_put(out, n, cap, repl3[k3]);
+                    if (n == usize_max()) {
+                        return false;
+                    }
+                    k3 += 1;
+                }
+                i = cb; // `{` 交给普通拷贝路径
+                line_start = false;
+                continue;
+            }
+        }
+        // `@alloc` / `@free`：等价的内置映射（见函数头注释）
+        var at_bound = i == 0;
+        if (i > 0) {
+            let pc = text[i - 1];
+            at_bound = not ((pc >= 97 and pc <= 122) or (pc >= 65 and pc <= 90) or (pc >= 48 and
+                pc <= 57) or pc == 95);
+        }
+        if (ch == 64 and at_bound and i + 6 <= @len(text) and fe_slice_is(text, i, 6, "@alloc")) {
+            let repl: str = "mem.heap_alloc";
+            var k: usize = 0;
+            while (k < @len(repl)) {
+                n = fe_std_real_put(out, n, cap, repl[k]);
+                if (n == usize_max()) {
+                    return false;
+                }
+                k += 1;
+            }
+            i += 6;
+            line_start = false;
+            continue;
+        }
+        if (ch == 64 and at_bound and i + 5 <= @len(text) and fe_slice_is(text, i, 5, "@free")) {
+            let repl2: str = "mem.heap_free";
+            var k2: usize = 0;
+            while (k2 < @len(repl2)) {
+                n = fe_std_real_put(out, n, cap, repl2[k2]);
+                if (n == usize_max()) {
+                    return false;
+                }
+                k2 += 1;
+            }
+            i += 5;
+            line_start = false;
+            continue;
+        }
+        // 模块限定符：`crypto.` / `tls.` / `tls13.`（标识符边界 + 后面紧跟 `.`）
+        if (at_bound) {
+            if (i + 7 <= @len(text) and fe_slice_is(text, i, 7, "crypto.")) {
+                i += 7;
+                line_start = false;
+                continue;
+            }
+            if (i + 6 <= @len(text) and fe_slice_is(text, i, 6, "tls13.")) {
+                i += 6;
+                line_start = false;
+                continue;
+            }
+            if (i + 4 <= @len(text) and fe_slice_is(text, i, 4, "tls.")) {
+                i += 4;
+                line_start = false;
+                continue;
+            }
+        }
+        n = fe_std_real_put(out, n, cap, ch);
+        if (n == usize_max()) {
+            fe_diag("selfexpr", "error[E0901]: std 真源码过滤器缓冲不足", text, i, 1,
+                "：这是后端的定宽缓冲，不是语言限制；请调大对应模块的 FE_*_CAP");
             return false;
         }
-        n = fe_pb_push(out, n, text, s, e - s);
-        * (out + n) = 10;
-        n += 1;
-        * (out + n) = 10;
-        n += 1;
-        k += 1;
+        line_start = is_line_end(ch);
+        i += 1;
     }
     * outlen = n;
     return true;
 }
 
+/// `std.crypto`：整份真源码（过滤见 `fe_std_real_surface`）。
+fn fe_crypto_surface(text: str, out: *mut u8, outlen: *mut usize) -> bool {
+    return fe_std_real_surface(text, out, FE_CRYPTO_CAP, outlen);
+}
+
 /// `std.x25519`：真实源码的**语义过滤**拷贝（去 `#[test]` 函数 / `import` 头 / `crypto.` 限定符）。
 /// 字符串字面量与行注释整段照抄，避免误伤里面的文本。
 fn fe_x25519_surface(text: str, out: *mut u8, outlen: *mut usize) -> bool {
+    // 与 crypto/tls/tls13 共用同一份真源码过滤器；`std/x25519.z` 只有测试剥离与
+    // `crypto.` 限定符两类改写，旧的内联循环保留在下面仅作历史对照（不可达）。
+    return fe_std_real_surface(text, out, FE_X25519_CAP, outlen);
     var n: usize = 0;
     var i: usize = 0;
     var line_start = true;
@@ -39954,6 +40384,9 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     var imn: usize = 0;
     // std.crypto 固定面是否已注入（std.x25519 依赖它；只许注入一次，否则重定义）
     var crypto_done = false;
+    // TLS 切片（M3-288）：std.tls / std.tls13 也走真源码；各自只注入一次。
+    var tls_done = false;
+    var tls13_done = false;
     // 2) 逐个 import：解析 → 读文件 → 校验 → 拼到前面
     scan = 0;
     while (scan < @len(src)) {
@@ -40178,104 +40611,114 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
-            // **密码学切片（M3-288 x25519 本轮）**：`std.crypto` 与 `std.x25519` 都走
-            // **真源码**路线（见 fe_crypto_surface / fe_x25519_surface 一节的说明）：
-            // crypto 只切固定面三个函数，x25519 整份（去 `#[test]` 自测）。
-            // x25519.z 里调 `crypto.crypto_hex_encode`（x_hex_eq），所以导入 x25519 时
-            // 若 crypto 固定面还没注入就先注入；`crypto_done` 保证只注入一次（重复定义
-            // 会被 fe_dup_check 判成重名）。
+            // **密码学 / TLS 切片（M3-288）**：`std.crypto` / `std.x25519` / `std.tls` /
+            // `std.tls13` 都走**真源码**路线（见 `fe_std_real_surface`）：只去掉
+            // `#[test]` 自测、`import` 头与模块限定符，`@alloc`/`@free` 改写成
+            // `mem.heap_alloc`/`mem.heap_free`（std/mem.z 里两者本来就是同一语义）。
+            // 依赖按 **crypto → tls → tls13** 顺序补齐：tls 调 crypto，tls13 调 crypto+tls。
+            // 每个模块只注入一次（`*_done`），否则 `fe_dup_check` 会判重名。
             if (std_sort == 0 and (fe_slice_is(src, no, nlen, "std.crypto") or fe_slice_is(src,
-                no, nlen, "std.x25519"))) {
-                // 两个名字都是 10 字节，必须按内容分（`std.crypto` / `std.x25519`）
+                no, nlen, "std.x25519") or fe_slice_is(src, no, nlen, "std.tls") or fe_slice_is(src,
+                no, nlen, "std.tls13"))) {
                 let is_x = fe_slice_is(src, no, nlen, "std.x25519");
+                let is_tls13 = fe_slice_is(src, no, nlen, "std.tls13");
+                let is_tls = fe_slice_is(src, no, nlen, "std.tls");
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
                     imlen[imn] = nlen - 4;
                     narea_len = fe_pb_push(narea, narea_len, src, no + 4, nlen - 4);
                     imn += 1;
                 }
-                var need_crypto = not is_x and not crypto_done;
-                if (is_x and not crypto_done) {
-                    need_crypto = true;
-                }
-                if (need_crypto) {
+                if (not crypto_done) {
                     var cok = true;
-                    let ctext = fe_std_self_text(input_path, "crypto", &mut cok);
+                    let ctext = fe_std_real_source(input_path, "crypto", FE_CRYPTO_CAP, &mut cok);
                     if (not cok) {
                         *ok = false;
                         mem.heap_free(narea_raw, FE_MAX_MSG);
                         mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
-                    var csurf_raw = mem.heap_alloc(FE_CRYPTO_CAP) catch |e| {
-                        *ok = false;
-                        mem.heap_free(narea_raw, FE_MAX_MSG);
-                        mem.heap_free(buf_raw, FE_MAX_SRC);
-                        return "";
-                    };
-                    let csurf: *mut u8 = csurf_raw as *mut u8;
-                    var cslen: usize = 0;
-                    if (not fe_crypto_surface(ctext, csurf, &mut cslen)) {
-                        *ok = false;
-                        mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
-                        mem.heap_free(narea_raw, FE_MAX_MSG);
-                        mem.heap_free(buf_raw, FE_MAX_SRC);
-                        return "";
-                    }
-                    if (tot + cslen + 1 > FE_MAX_SRC) {
+                    if (tot + @len(ctext) + 1 > FE_MAX_SRC) {
                         fe_diag("selfexpr",
-                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing the std.crypto surface",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing std.crypto",
                             src, 0, 0, "");
                         * ok = false;
-                        mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
                         mem.heap_free(narea_raw, FE_MAX_MSG);
                         mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
-                    tot = fe_pb_push(buf, tot, obs_rt.zrt_str_make(csurf, cslen), 0, cslen);
+                    tot = fe_pb_push(buf, tot, ctext, 0, @len(ctext));
                     * (buf + tot) = 10;
                     tot += 1;
-                    mem.heap_free(csurf_raw, FE_CRYPTO_CAP);
                     crypto_done = true;
+                }
+                if ((is_tls or is_tls13) and not tls_done) {
+                    var tok = true;
+                    let ttext = fe_std_real_source(input_path, "tls", FE_TLS_CAP, &mut tok);
+                    if (not tok) {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    if (tot + @len(ttext) + 1 > FE_MAX_SRC) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing std.tls",
+                            src, 0, 0, "");
+                        * ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    tot = fe_pb_push(buf, tot, ttext, 0, @len(ttext));
+                    * (buf + tot) = 10;
+                    tot += 1;
+                    tls_done = true;
+                }
+                if (is_tls13 and not tls13_done) {
+                    var t3ok = true;
+                    let t3text = fe_std_real_source(input_path, "tls13", FE_TLS13_CAP, &mut t3ok);
+                    if (not t3ok) {
+                        *ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    if (tot + @len(t3text) + 1 > FE_MAX_SRC) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: merged source exceeds FE_MAX_SRC while importing std.tls13",
+                            src, 0, 0, "");
+                        * ok = false;
+                        mem.heap_free(narea_raw, FE_MAX_MSG);
+                        mem.heap_free(buf_raw, FE_MAX_SRC);
+                        return "";
+                    }
+                    tot = fe_pb_push(buf, tot, t3text, 0, @len(t3text));
+                    * (buf + tot) = 10;
+                    tot += 1;
+                    tls13_done = true;
                 }
                 if (is_x) {
                     var xok = true;
-                    let xtext = fe_std_self_text(input_path, "x25519", &mut xok);
+                    let xtext = fe_std_real_source(input_path, "x25519", FE_X25519_CAP, &mut xok);
                     if (not xok) {
                         *ok = false;
                         mem.heap_free(narea_raw, FE_MAX_MSG);
                         mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
-                    var xsurf_raw = mem.heap_alloc(FE_X25519_CAP) catch |e| {
-                        *ok = false;
-                        mem.heap_free(narea_raw, FE_MAX_MSG);
-                        mem.heap_free(buf_raw, FE_MAX_SRC);
-                        return "";
-                    };
-                    let xsurf: *mut u8 = xsurf_raw as *mut u8;
-                    var xslen: usize = 0;
-                    if (not fe_x25519_surface(xtext, xsurf, &mut xslen)) {
-                        *ok = false;
-                        mem.heap_free(xsurf_raw, FE_X25519_CAP);
-                        mem.heap_free(narea_raw, FE_MAX_MSG);
-                        mem.heap_free(buf_raw, FE_MAX_SRC);
-                        return "";
-                    }
-                    if (tot + xslen + 1 > FE_MAX_SRC) {
+                    if (tot + @len(xtext) + 1 > FE_MAX_SRC) {
                         fe_diag("selfexpr",
                             "error[E0901]: merged source exceeds FE_MAX_SRC while importing std.x25519",
                             src, 0, 0, "");
                         * ok = false;
-                        mem.heap_free(xsurf_raw, FE_X25519_CAP);
                         mem.heap_free(narea_raw, FE_MAX_MSG);
                         mem.heap_free(buf_raw, FE_MAX_SRC);
                         return "";
                     }
-                    tot = fe_pb_push(buf, tot, obs_rt.zrt_str_make(xsurf, xslen), 0, xslen);
+                    tot = fe_pb_push(buf, tot, xtext, 0, @len(xtext));
                     * (buf + tot) = 10;
                     tot += 1;
-                    mem.heap_free(xsurf_raw, FE_X25519_CAP);
                 }
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;

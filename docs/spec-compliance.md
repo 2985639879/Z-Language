@@ -16523,3 +16523,54 @@ zero_pub=rejected
 
 C 档剩余 6 个：`tls13_key_schedule` / `tls13_keyschedule` / `tls_aead_chacha20` / `tls_aes_gcm` / `x509_parse`
 —— **同一条路已铺好**（crypto.z 的 SHA-256/HMAC/HKDF 是纯 Z ✓），主要还差 `@panic` 语句、extern fn/@alloc/@free 的对应物
+
+## 附 685：M3-311（2026-12-09）— **TLS 三件套解锁**（key_schedule / chacha20 / **AES-GCM**）+ 修**字节紧凑数组按值形参 ABI**；10/16 → **14/16**
+
+### 一、能力（三个 TLS 用例全部两通道逐字节一致）
+
+```
+tls13_key_schedule: early=33ad0a1c…       ✓ 逐字节一致
+tls_aead_chacha20:  cipher+tag=d31a8d34…  ✓ 逐字节一致
+tls_aes_gcm:        gcm16=0388dace60b6a392f328c2b971b2fe78d24e503a1bb037071c71b35d987b8657  ✓ 逐字节一致
+x25519_dh:          5 行一致 ✓（未弄坏）
+```
+
+### 二、**AES-GCM 静默错值的根因（实证）**
+
+**字节紧凑数组按值形参的 ABI 不一致** ✗：
+- 调用方传的是「**元素 0 的槽地址**」（`fe_arr_addr_slot`），本地 `[N]u8` **字节紧凑**（`U8SL=1`，VBASE = 字节原点）；
+- 形参序言却按「一元素一格」存储、`U8SL=0` 登记；
+- ⇒ 形参再转传时把**逐格 qword 块的字节原点**交给下一层，下一层逐字节读到的就是**相邻槽的低位字节** ✗
+- AES 的 `tls_aes_add_round_key/sub_shift/mix_columns(st: [16]u8) -> [16]u8` 全部命中 ⇒ GCM keystream 变垃圾 ✗
+
+**修法（`std/selfexpr.z` 6222–6310，4 处）**：统一 ABI —— **字节紧凑数组按值形参 = 与本地数组同一布局**：
+`ntot = (na+7)/8` 格、`VBASE = base + ntot - 1`（字节原点）、`FE_CTX_U8SL = 1` 登记、
+序言拷贝按 qword 整段搬 `ceil(N/8)` 个槽（尾部不足 8 字节的多读部分永不使用）✓
+
+### 三、TLS 接线（从快照恢复 + 修对）
+
+- `std.tls` / `std.tls13` / `std.crypto` **真源码合并**（同 `std.x25519` 先例 ✓）
+- `tls13_keyschedule` 仍具名拒绝（`tls13_transcript_add` 身体生成中止 ✗ 下一片）
+- `x509_parse` 仍具名拒绝（`import std.x509` 未接线 ✗ 下一片）
+
+### 四、验收（**我独立跑**）
+
+| 项 | 结果 |
+|---|---|
+| 3 个 TLS 用例 | **逐字节一致** ✅（我独立 cmp，**独立目录**）|
+| **自举三阶段定点** | **s2 = s3 = 2293963 字节**，逐字节相同 ✅ |
+| **自举验证** | **identical 126 / differs 0 / skipped 1** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 四份探针 / fmt / docs / fib | 子 agent 在同一源码：4×PASS / OK(420) / PASS / PASS(22) ✅ |
+| `calc.z` | **未改** ✓ |
+
+### 五、**这轮的教训（第 4 次环境假象，必须记）**
+
+1. **`git checkout` 回退源码但没重建 `zig-out/bin/zself`** ⇒ 我测出的"HEAD 上 ks/ch 一致 + gcm 能编"全是**旧二进制**的假象 ✗
+2. **`/tmp` 路径冲突**（`/tmp/vs` 之前是个目录）⇒ 4 个用例全报错 ✗
+⇒ **硬规矩**：验证必须**独立目录** + **先重建 zself 再测** + **任何"红"先怀疑环境**（二进制新鲜度/路径冲突/并发实例）✓
+
+### 六、计数
+
+**16 个 refused：10/16 → 14/16** ✓
+剩余 2 个：`tls13_keyschedule`（`tls13_transcript_add`）、`x509_parse`（`import std.x509` 接线）
