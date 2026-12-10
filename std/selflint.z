@@ -4,14 +4,15 @@
 //! L0004--L0009/L0011 镜像 compiler/src/lint_rules.zig；L0001--L0003 对应 pipeline.zig。
 //! 对齐参考：只有依赖闭包的 `selfcheck.check_status` 全部为 0 时才跑 L0001--L0003；
 //! 任一文件失败就跳过这些 AST 规则并把汇总标记为 source-rules-only。
-//! 具名限制：本模块不是 parser/checker；check 失败时 reference 的 E 诊断不重印
-//! （lint_parity 的 full 通道仍可能因此差异），本模块也不复刻错误正文。
+//! 入口文件的 E 诊断由 `selfdiag` 按参考格式输出；依赖闭包预检仍保持静默。
+//! 未覆盖的词法/parser 新形态不得由本模块伪装为检查通过。
 
 import std.fs;
 import std.io;
 import std.obs_rt;
 import std.process;
 import std.selfcheck;
+import std.selfdiag;
 import std.selflex;
 import std.text;
 
@@ -1616,6 +1617,12 @@ pub fn lint_file(path: str) -> usize {
     if (total > 0) {
         sl_summary(total);
     }
+    let _ = obs_rt.zrt_static_slot_set(1, 1);
+    if (selfdiag.begin(path, src)) {
+        let _ = selfcheck.scan(cap, src);
+        let _ = selfdiag.finish();
+    }
+    let _ = obs_rt.zrt_static_slot_set(1, 0);
     var root = process.proc_env("Z_STD_DIR") orelse "/home/ZLanguage/std";
     var seen_raw = @alloc(256 * 16) catch |e| {
         // Even without traversal storage we can still ask the entry file itself.

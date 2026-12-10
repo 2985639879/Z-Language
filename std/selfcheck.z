@@ -1,16 +1,17 @@
 #![unsafe]
 
-//! Z 自举阶段 C 的第 1 步：**用 Z 写的诊断扫描器**（当前覆盖 E0104「缺分号」与
-//! E0201「重复函数定义」）。
+//! Z 自举诊断扫描器：覆盖当前负向语料的 E01xx--E07xx 诊断。
 //!
-//! 输出格式与 `tests/selfhost/diag_ref.sh` 归一化后的参考实现一致：每行 `<code> <line> <col>`。
-//! 只做**语法层**能判定的诊断；类型/所有权/错误集等语义诊断（E02xx 其余、E03xx–E07xx）属后续阶段。
+//! 简码接口保留给旧调用方；完整正文由 `selfdiag` 采集同一扫描结果后渲染。
+//! 整数范围补充位于 `selfint`，与内部 retag 过程保持独立。
 //!
 //! 命名约定：内部函数一律带 `sc_` 前缀（Z 的私有名没有模块限定，避免与其他 std 模块重名）。
 
 import std.io;
 import std.obs_rt;
+import std.selfint;
 import std.selflex;
+import std.selfdiag;
 import std.text;
 
 // ---------------------------------------------------------------------------
@@ -268,6 +269,10 @@ fn sc_report(code: str, line: usize, col: usize) -> void {
     // 标志放在进程级静态槽里（stdlib 单例的既有做法，RFC-0012）：Z 没有模块级
     // `var`，而逐层给 ~50 个内部函数加参数会改动整条扫描链路；单线程 lint 进程里
     // set/restore 足够。
+    if (obs_rt.zrt_static_slot_get(1) != 0) {
+        selfdiag.record(code, line, col);
+        return;
+    }
     if (obs_rt.zrt_static_slot_get(SC_QUIET_SLOT) != 0) {
         return;
     }
@@ -299,13 +304,13 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     let toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
     var errs: usize = 0;
     let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var count: usize = selfint.integer_ranges(toks, n, base);
     // 一次性把 tag 改写成内部编号：之后所有规则都用「常量 vs 局部值」比较，不再逐 token
     // 调 `selflex.tag_id`（见文件顶部 `SC_T_*` 注释与实测数据）。
     if (sc_retag(toks, n) == false) {
         @free(toks_raw, alloc_size * SC_TOK_BYTES);
         return 0;
     }
-    var count: usize = 0;
     // --- 顶层：import 结尾必须 `;`；fn 名重复 → E0201
     var names_raw = @alloc(4096 * 16) catch |e| {
         @free(toks_raw, alloc_size * SC_TOK_BYTES);

@@ -1,0 +1,398 @@
+#![unsafe]
+
+//! Conservative decimal integer-range supplement for the self-hosted checker.
+//! Only explicitly typed or exactly inferable forms are diagnosed. Unknown
+//! expressions, casts and dynamic calls are deliberately left to the checker.
+
+import std.io;
+import std.obs_rt;
+import std.selfdiag;
+import std.selflex;
+import std.text;
+
+fn si_at(toks: *mut selflex.Tok, i: usize) -> selflex.Tok {
+    return *(toks + i);
+}
+
+fn si_name(base: *mut u8, t: selflex.Tok) -> str {
+    return selflex.substr_ptr(base, t.off, t.off + t.len);
+}
+
+fn si_trivia(tag: usize) -> bool {
+    return tag == selflex.tag_id("newline") or tag == selflex.tag_id("line_comment") or tag == selflex.tag_id(
+        "doc_comment") or tag == selflex.tag_id("block_comment");
+}
+
+fn si_next(toks: *mut selflex.Tok, n: usize, from: usize) -> usize {
+    var i = from;
+    while (i < n and si_trivia(si_at(toks, i).tag)) {
+        i += 1;
+    }
+    return i;
+}
+
+fn si_report(t: selflex.Tok) -> void {
+    if (obs_rt.zrt_static_slot_get(1) != 0) {
+        selfdiag.record("E0202", t.line, t.col);
+        return;
+    }
+    if (obs_rt.zrt_static_slot_get(13) != 0) {
+        return;
+    }
+    io.print("E0202 ");
+    io.print_int(t.line as i64);
+    io.print(" ");
+    io.print_int(t.col as i64);
+    io.println("");
+}
+
+fn si_dec_gt(base: *mut u8, t: selflex.Tok, bound: str) -> bool {
+    let s = si_name(base, t);
+    var first: usize = 0;
+    while (first + 1 < @len(s) and s[first] == 48) {
+        first += 1;
+    }
+    var i = first;
+    while (i < @len(s)) {
+        if (s[i] < 48 or s[i] > 57) {
+            return false;
+        }
+        i += 1;
+    }
+    let digits = @len(s) - first;
+    if (digits != @len(bound)) {
+        return digits > @len(bound);
+    }
+    i = 0;
+    while (i < digits) {
+        if (s[first + i] != bound[i]) {
+            return s[first + i] > bound[i];
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn si_int_type(ty: str) -> bool {
+    return text.eql(ty, "i8") or text.eql(ty, "i16") or text.eql(ty, "i32") or text.eql(ty,
+        "i64") or text.eql(ty, "u8") or text.eql(ty, "u16") or text.eql(ty, "u32") or text.eql(ty,
+        "u64");
+}
+
+fn si_outside(base: *mut u8, value: selflex.Tok, ty: str, negative: bool) -> bool {
+    var bound: str = "18446744073709551615";
+    if (negative) {
+        if (text.eql(ty, "i8")) {
+            bound = "128";
+        } else if (text.eql(ty, "i16")) {
+            bound = "32768";
+        } else if (text.eql(ty, "i32")) {
+            bound = "2147483648";
+        } else if (text.eql(ty, "i64")) {
+            bound = "9223372036854775808";
+        } else {
+            return true;
+        }
+    } else if (text.eql(ty, "i8")) {
+        bound = "127";
+    } else if (text.eql(ty, "i16")) {
+        bound = "32767";
+    } else if (text.eql(ty, "i32")) {
+        bound = "2147483647";
+    } else if (text.eql(ty, "i64")) {
+        bound = "9223372036854775807";
+    } else if (text.eql(ty, "u8")) {
+        bound = "255";
+    } else if (text.eql(ty, "u16")) {
+        bound = "65535";
+    } else if (text.eql(ty, "u32")) {
+        bound = "4294967295";
+    } else if (not text.eql(ty, "u64")) {
+        return false;
+    }
+    return si_dec_gt(base, value, bound);
+}
+
+fn si_small(base: *mut u8, t: selflex.Tok) -> i64 {
+    let s = si_name(base, t);
+    var v: i64 = 0;
+    var i: usize = 0;
+    while (i < @len(s) and s[i] >= 48 and s[i] <= 57) {
+        if (v > 100000000000000000) {
+            return 9223372036854775807;
+        }
+        v = v * 10 + ((s[i] - 48) as i64);
+        i += 1;
+    }
+    return v;
+}
+
+fn si_eval(toks: *mut selflex.Tok, n: usize, base: *mut u8, from: usize) -> [2]i64 {
+    var i = si_next(toks, n, from);
+    var neg = false;
+    if (i < n and si_at(toks, i).tag == selflex.tag_id("minus")) {
+        neg = true;
+        i = si_next(toks, n, i + 1);
+    }
+    if (i >= n or si_at(toks, i).tag != selflex.tag_id("int_lit")) {
+        return [2]i64{ 0, 0 };
+    }
+    var value = si_small(base, si_at(toks, i));
+    if (value == 9223372036854775807) {
+        return [2]i64{ 0, 0 };
+    }
+    if (neg) {
+        value = -value;
+    }
+    var next = si_next(toks, n, i + 1);
+    while (next < n and si_at(toks, next).tag != selflex.tag_id("semicolon")) {
+        let op = si_at(toks, next).tag;
+        if (op != selflex.tag_id("plus") and op != selflex.tag_id("minus")) {
+            return [2]i64{ 0, 0 };
+        }
+        let rhs = si_next(toks, n, next + 1);
+        if (rhs >= n or si_at(toks, rhs).tag != selflex.tag_id("int_lit")) {
+            return [2]i64{ 0, 0 };
+        }
+        let v = si_small(base, si_at(toks, rhs));
+        if (v == 9223372036854775807) {
+            return [2]i64{ 0, 0 };
+        }
+        if (op == selflex.tag_id("plus")) {
+            value += v;
+        } else {
+            value -= v;
+        }
+        next = si_next(toks, n, rhs + 1);
+    }
+    if (next >= n or si_at(toks, next).tag != selflex.tag_id("semicolon")) {
+        return [2]i64{ 0, 0 };
+    }
+    return [2]i64{ 1, value };
+}
+
+fn si_small_outside(v: i64, ty: str) -> bool {
+    if (text.eql(ty, "i8")) {
+        return v < -128 or v > 127;
+    }
+    if (text.eql(ty, "i16")) {
+        return v < -32768 or v > 32767;
+    }
+    if (text.eql(ty, "i32")) {
+        return v < -2147483648 or v > 2147483647;
+    }
+    if (text.eql(ty, "u8")) {
+        return v < 0 or v > 255;
+    }
+    if (text.eql(ty, "u16")) {
+        return v < 0 or v > 65535;
+    }
+    if (text.eql(ty, "u32")) {
+        return v < 0 or v > 4294967295;
+    }
+    return v < 0 and text.eql(ty, "u64");
+}
+
+fn si_field_type(toks: *mut selflex.Tok, n: usize, base: *mut u8, ty: str, field: str) -> str {
+    var i: usize = 0;
+    while (i < n) {
+        if (si_at(toks, i).tag == selflex.tag_id("kw_struct")) {
+            let name = si_next(toks, n, i + 1);
+            if (name < n and text.eql(si_name(base, si_at(toks, name)), ty)) {
+                let open = si_next(toks, n, name + 1);
+                var j = si_next(toks, n, open + 1);
+                while (j < n and si_at(toks, j).tag != selflex.tag_id("r_brace")) {
+                    if (si_at(toks, j).tag == selflex.tag_id("ident") and text.eql(si_name(base,
+                        si_at(toks, j)), field)) {
+                        let colon = si_next(toks, n, j + 1);
+                        let ft = si_next(toks, n, colon + 1);
+                        if (ft < n) {
+                            return si_name(base, si_at(toks, ft));
+                        }
+                    }
+                    j = si_next(toks, n, j + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn si_fn_type(toks: *mut selflex.Tok, n: usize, base: *mut u8, name: str) -> str {
+    var i: usize = 0;
+    while (i < n) {
+        if (si_at(toks, i).tag == selflex.tag_id("kw_fn")) {
+            let fni = si_next(toks, n, i + 1);
+            if (fni < n and text.eql(si_name(base, si_at(toks, fni)), name)) {
+                var j = si_next(toks, n, fni + 1);
+                if (j >= n or si_at(toks, j).tag != selflex.tag_id("l_paren")) {
+                    return "";
+                }
+                j = si_next(toks, n, j + 1);
+                let colon = si_next(toks, n, j + 1);
+                let ty = si_next(toks, n, colon + 1);
+                if (ty < n) {
+                    return si_name(base, si_at(toks, ty));
+                }
+            }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn si_const_value(toks: *mut selflex.Tok, n: usize, base: *mut u8, name: str) -> usize {
+    var i: usize = 0;
+    while (i < n) {
+        if (si_at(toks, i).tag == selflex.tag_id("kw_const")) {
+            let ni = si_next(toks, n, i + 1);
+            if (ni < n and text.eql(si_name(base, si_at(toks, ni)), name)) {
+                var eq = si_next(toks, n, ni + 1);
+                if (eq < n and si_at(toks, eq).tag == selflex.tag_id("colon")) {
+                    eq = si_next(toks, n, eq + 1);
+                    eq = si_next(toks, n, eq + 1);
+                }
+                if (eq < n and si_at(toks, eq).tag == selflex.tag_id("eq")) {
+                    return si_next(toks, n, eq + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn integer_ranges(toks: *mut selflex.Tok, n: usize, base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let t = si_at(toks, i);
+        if (t.tag == selflex.tag_id("kw_const") or t.tag == selflex.tag_id("kw_let") or t.tag ==
+            selflex.tag_id("kw_var")) {
+            let ni = si_next(toks, n, i + 1);
+            var after = si_next(toks, n, ni + 1);
+            var ty: str = "";
+            if (after < n and si_at(toks, after).tag == selflex.tag_id("colon")) {
+                let ti = si_next(toks, n, after + 1);
+                ty = si_name(base, si_at(toks, ti));
+                after = si_next(toks, n, ti + 1);
+            }
+            if (ni < n and after < n and si_at(toks, after).tag == selflex.tag_id("eq")) {
+                var v = si_next(toks, n, after + 1);
+                let pos = v;
+                var neg = false;
+                if (v < n and si_at(toks, v).tag == selflex.tag_id("minus")) {
+                    neg = true;
+                    v = si_next(toks, n, v + 1);
+                }
+                if (v < n and si_at(toks, v).tag == selflex.tag_id("int_lit")) {
+                    let end = si_next(toks, n, v + 1);
+                    if (@len(ty) == 0 and end < n and si_at(toks, end).tag == selflex.tag_id(
+                        "semicolon")) {
+                        var bad = si_dec_gt(base, si_at(toks, v), "18446744073709551615");
+                        if (neg) {
+                            bad = si_dec_gt(base, si_at(toks, v), "9223372036854775808");
+                        }
+                        if (bad) {
+                            si_report(t);
+                            count += 1;
+                        }
+                    } else if (si_int_type(ty)) {
+                        var bad = false;
+                        if (end < n and si_at(toks, end).tag == selflex.tag_id("semicolon")) {
+                            bad = si_outside(base, si_at(toks, v), ty, neg);
+                        } else {
+                            let ev = si_eval(toks, n, base, after + 1);
+                            if (ev[0] != 0) {
+                                bad = si_small_outside(ev[1], ty);
+                            }
+                        }
+                        if (bad and pos < n) {
+                            si_report(si_at(toks, pos));
+                            count += 1;
+                        }
+                    }
+                } else if (@len(ty) > 0 and not si_int_type(ty)) {
+                    var j = si_next(toks, n, after + 1);
+                    if (j < n and si_at(toks, j).tag == selflex.tag_id("ident")) {
+                        j = si_next(toks, n, j + 1);
+                    }
+                    if (j < n and si_at(toks, j).tag == selflex.tag_id("l_brace")) {
+                        j = si_next(toks, n, j + 1);
+                        while (j < n and si_at(toks, j).tag != selflex.tag_id("r_brace")) {
+                            if (si_at(toks, j).tag == selflex.tag_id("ident")) {
+                                let colon = si_next(toks, n, j + 1);
+                                var val = si_next(toks, n, colon + 1);
+                                var fneg = false;
+                                if (val < n and si_at(toks, val).tag == selflex.tag_id("minus")) {
+                                    fneg = true;
+                                    val = si_next(toks, n, val + 1);
+                                }
+                                if (val < n and si_at(toks, val).tag == selflex.tag_id("int_lit")
+                                    and si_at(toks, val).len >= 3) {
+                                    let ft = si_field_type(toks, n, base, ty, si_name(base,
+                                        si_at(toks, j)));
+                                    if (si_outside(base, si_at(toks, val), ft, fneg)) {
+                                        si_report(si_at(toks, val));
+                                        count += 1;
+                                    }
+                                }
+                                j = val;
+                            }
+                            j = si_next(toks, n, j + 1);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < n) {
+        let t = si_at(toks, i);
+        if (t.tag == selflex.tag_id("ident")) {
+            let open = si_next(toks, n, i + 1);
+            var is_decl = false;
+            if (i > 0 and si_at(toks, i - 1).tag == selflex.tag_id("kw_fn")) {
+                is_decl = true;
+            }
+            if (not is_decl and open < n and si_at(toks, open).tag == selflex.tag_id("l_paren")) {
+                var arg = si_next(toks, n, open + 1);
+                var neg = false;
+                if (arg < n and si_at(toks, arg).tag == selflex.tag_id("minus")) {
+                    neg = true;
+                    arg = si_next(toks, n, arg + 1);
+                }
+                var interesting = false;
+                if (arg < n and si_at(toks, arg).tag == selflex.tag_id("int_lit") and si_at(toks,
+                    arg).len >= 3) {
+                    interesting = true;
+                } else if (arg < n and si_at(toks, arg).tag == selflex.tag_id("ident") and si_at(
+                    toks, arg).len > 0 and *(base + si_at(toks, arg).off) >= 65 and *(base + si_at(
+                    toks, arg).off) <= 90) {
+                    interesting = true;
+                }
+                if (interesting) {
+                    let ty = si_fn_type(toks, n, base, si_name(base, t));
+                    if (si_int_type(ty)) {
+                        if (arg < n and si_at(toks, arg).tag == selflex.tag_id("ident")) {
+                            let cv = si_const_value(toks, n, base, si_name(base, si_at(toks, arg)));
+                            if (cv < n and si_at(toks, cv).tag == selflex.tag_id("int_lit") and
+                                si_outside(base, si_at(toks, cv), ty, false)) {
+                                si_report(si_at(toks, arg));
+                                count += 1;
+                            }
+                        } else if (arg < n and si_at(toks, arg).tag == selflex.tag_id("int_lit")
+                            and si_outside(base, si_at(toks, arg), ty, neg)) {
+                            si_report(si_at(toks, arg));
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
+}

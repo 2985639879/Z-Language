@@ -16830,3 +16830,53 @@ z --version              # z 0.1.0
 1. **full parity 的 E 诊断正文**（83 negative + L0009）✗ 下一片
 2. `z fmt` 默认分派（`compiler/src/main.zig`，别人工作区 ✗）
 3. 初始种子仍需一次 Zig（固有 ✓）
+
+## 附 693：M3-318（2026-12-11）— **完整诊断正文 Z 化**（full parity）：83/83 负向用例与参考逐字节一致
+
+### 一、能力
+
+Z 侧诊断从**简码行**（`E0104 4 1`）升级为**完整诊断正文**（与参考 `z check` **逐字节一致**）：
+
+```
+path:line:col: error[CODE]: <message>
+  <line> | <source line>
+    | ^^
+  note: <note text> (<line>:<col>)
+1 error(s), 0 warning(s)
+```
+
+**83/83 负向用例与参考逐字节一致**（消息、源码行、caret、note、顺序、汇总全部对齐）✓
+
+### 二、改动
+
+- **新 `std/selfdiag.z`**：诊断采集、**消息目录**、span、完整渲染 ✓
+- **新 `std/selfint.z`**：保守整数范围/常量表达式补充扫描 ✓
+- **`std/selfcheck.z`**：接入完整诊断采集 ✓
+- **`std/selflint.z`**：入口文件输出参考格式 E 诊断 ✓
+- **`selfhost/diag.z` / `selfhost/z.z`**：完整 `diag` 输出（standalone 保留历史 rc=0、`Z_SELF_DIAG` 提供旧简码兼容钩子）✓
+- **`tests/selfhost/run.sh`**：83 个完整正文比对 ✓
+
+### 三、实测
+
+| 测量 | 改前 | 改后 |
+|---|---|---|
+| 全集 **full** | 135 / **84** | **220 / 1** ✅ |
+| 全集 **lint** | 219 / 0 | **221 / 0** ✅ |
+| `--valid-only` | — | **full 137/0、lint 137/0** ✅（我独立复核）|
+| 唯一 full 差异 | — | **既有 L0009 探针**（不是新引入）|
+| 门禁 | — | **384 passed / 0 failed**（`FAIL` 计数 = 0，我独立跑）✅ |
+| 自举验证 / docs / fmt / fib | 126/0/1、PASS、424 files、PASS(22) ✅（子 agent + 我复核）|
+
+### 四、至此（M3-318）
+
+**"全部 Z 化"里程碑**：
+- M1 编译工具链全 Z ✅（附 687）
+- M2 格式化 fmt ✅（幂等 149/0、双 pass、诊断细分）
+- M3 lint ✅（10 规则、正向 135/0、无效源码抑制）
+- **完整诊断正文** ✅（83/83 负向、full 220/1）
+- M4 统一 CLI ✅（build/ast/diag/fmt 逐字节一致）
+
+**剩余（如实）**：
+1. 唯一 full 差异 = 既有 **L0009 探针**（SQL 拼接规则的诊断正文字样）
+2. `z fmt` 默认分派（`compiler/src/main.zig`，别人工作区 ✗）
+3. 初始种子仍需一次 Zig（固有 ✓）

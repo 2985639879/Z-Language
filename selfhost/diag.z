@@ -1,6 +1,6 @@
 module main;
 
-// 阶段 C 第 1 步 CLI：用 Z 写的诊断扫描器输出 `<code> <line> <col>`（与参考实现归一化后一致）。
+// 诊断 CLI：输出与参考 `z check` 一致的完整诊断正文。
 //
 //   ./z run selfhost/diag.z <file...>
 
@@ -8,6 +8,7 @@ import std.fs;
 import std.io;
 import std.process;
 import std.selfcheck;
+import std.selfdiag;
 
 fn main() -> i32 {
     var idx: usize = 1;
@@ -18,8 +19,22 @@ fn main() -> i32 {
             idx += 1;
             continue;
         };
-        selfcheck.scan(@len(src) + 64, src);
+        // Legacy --cc=self hook: pipeline selfCheck deliberately consumes only
+        // compact stdout lines. This mode is opt-in through its documented env.
+        if (@len(process.proc_env("Z_SELF_DIAG") orelse "") > 0) {
+            let _ = selfcheck.scan(@len(src) + 64, src);
+            idx += 1;
+            continue;
+        }
+        if (selfdiag.begin(path, src)) {
+            let _ = selfcheck.scan(@len(src) + 64, src);
+            let _ = selfdiag.finish();
+        } else {
+            let _ = selfcheck.scan(@len(src) + 64, src);
+        }
         idx += 1;
     }
+    // Keep the standalone scanner's historical always-zero status. The unified
+    // `z diag` command is the check-style entry point with a failing status.
     return 0;
 }

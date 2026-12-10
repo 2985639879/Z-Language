@@ -222,33 +222,21 @@ else
     bad "build selfhost/ast.z --stmts" "$(cat "$TMP/b3build.log")"
 fi
 
-# 10) 阶段 C 第 1 步：Z 写的诊断扫描器（E0104 缺分号 / E0201 重复顶层函数名）
-#     对下列负向用例，`selfhost/diag.z` 输出的 `<code> <line> <col>` 必须与参考实现
-#     （`z check` 归一化后）逐行一致。
+# 10) 诊断正文与参考 `z check` 逐字节一致（full parity）。
 if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
-    # 覆盖地板：至少 23 个负向文件能报出**与参考一致**的诊断（只增不减）
-    COVERAGE_FLOOR=79
+    COVERAGE_FLOOR=83
     dfail=""
     dcount=0
     dhit=0
     for f in tests/negative/*.z; do
         dcount=$((dcount+1))
-        "$Z" check "$f" 2>&1 | grep -oE ':[0-9]+:[0-9]+: error\[E[0-9]+\]' \
-            | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort >"$TMP/dref.txt"
-        "$TMP/zdiag" "$f" 2>&1 | sort >"$TMP/dmine.txt"
-        if [ -s "$TMP/dmine.txt" ]; then
-            # 我方报告的每一条都必须出现在参考输出中（宁缺勿错）
-            missing=""
-            while read -r line; do
-                [ -z "$line" ] && continue
-                grep -qxF "$line" "$TMP/dref.txt" || missing="$missing [$line]"
-            done < "$TMP/dmine.txt"
-            if [ -n "$missing" ]; then
-                dfail="$dfail $(basename "$f"):$missing"
-            else
-                dhit=$((dhit+1))
-            fi
+        "$Z" check "$f" >"$TMP/dref.txt" 2>&1 || true
+        "$TMP/zdiag" "$f" >"$TMP/dmine.txt" 2>&1 || true
+        if cmp -s "$TMP/dref.txt" "$TMP/dmine.txt"; then
+            dhit=$((dhit+1))
+        else
+            dfail="$dfail $(basename "$f")"
         fi
     done
     # 精确性：对**正例语料与 std/ 全部文件**不得报任何诊断（宁漏报，不误报）
@@ -1144,16 +1132,16 @@ if [ -x "$TMP/zdiag" ]; then
     dx_exact=0; dx_sub=0; dx_extra=0
     for df in tests/negative/*.z; do
         "$Z" check "$df" 2>&1 | grep -oE ":[0-9]+:[0-9]+: error\[E[0-9]+\]" | sed 's/^:\([0-9]*\):\([0-9]*\): error\[\(E[0-9]*\)\]/\3 \1 \2/' | sort > "$TMP/dxr.txt"
-        "$TMP/zdiag" "$df" 2>&1 | sort > "$TMP/dxm.txt"
+        env Z_SELF_DIAG=1 "$TMP/zdiag" "$df" 2>&1 | sort > "$TMP/dxm.txt"
         dx_miss=$(comm -23 "$TMP/dxr.txt" "$TMP/dxm.txt" | grep -c .  || true)
         dx_xtra=$(comm -13 "$TMP/dxr.txt" "$TMP/dxm.txt" | grep -c .  || true)
         if [ "$dx_xtra" -gt 0 ]; then dx_extra=$((dx_extra+1)); fi
         if [ "$dx_miss" -gt 0 ]; then dx_sub=$((dx_sub+1)); else dx_exact=$((dx_exact+1)); fi
     done
-    if [ "$dx_exact" = "79" ] && [ "$dx_extra" = "0" ]; then
-        ok "diagnostics are EXACT on all 79 negative files (multiset equal, no extra lines)"
+    if [ "$dx_exact" = "83" ] && [ "$dx_extra" = "0" ]; then
+        ok "diagnostics are EXACT on all 83 negative files (multiset equal, no extra lines)"
     else
-        bad "diagnostic exactness" "exact=$dx_exact subset_only=$dx_sub with_extra=$dx_extra (want 79/0/0)"
+        bad "diagnostic exactness" "exact=$dx_exact subset_only=$dx_sub with_extra=$dx_extra (want 83/0/0)"
     fi
 fi
 
