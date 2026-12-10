@@ -622,6 +622,8 @@ struct Scan {
     stat: usize
     newlines: usize
     errors: usize
+    err_line: usize
+    err_col: usize
     quiet: bool
     keep: bool
     out: *mut Tok
@@ -634,6 +636,17 @@ struct ScanOut {
     stat: usize
     newlines: usize
     errors: usize
+    err_line: usize
+    err_col: usize
+}
+
+/// 记一条词法诊断，并保留**第一条**诊断的 1-based 行列（供 zfmt E0903a 定位）。
+fn note_error(sc: *mut Scan) -> void {
+    if ((*sc).errors == 0) {
+        (*sc).err_line = (*sc).line;
+        (*sc).err_col = (*sc).col;
+    }
+    (*sc).errors = (*sc).errors + 1;
 }
 
 fn put(out: *mut Tok, cap: usize, n: usize, tag: usize, line: usize, col: usize, off: usize, len
@@ -875,7 +888,7 @@ fn scan_slash(sc: *mut Scan) -> void {
         }
         if (depth != 0) {
             // E0102 unterminated block comment
-            (*sc).errors = (*sc).errors + 1;
+            note_error(sc);
         }
         emit(sc, T_BLOCK_COMMENT, start, sl, sc0);
         return;
@@ -909,7 +922,7 @@ fn scan_string(sc: *mut Scan) -> void {
         }
         if (c == 10) {
             // E0102 unterminated string literal
-            (*sc).errors = (*sc).errors + 1;
+            note_error(sc);
             emit(sc, T_STRING_LIT, start, sl, sc0);
             return;
         }
@@ -917,7 +930,7 @@ fn scan_string(sc: *mut Scan) -> void {
             let d = decode_escape(src, (*sc).p);
             if (not d.valid) {
                 // E0103 invalid escape sequence in string literal
-                (*sc).errors = (*sc).errors + 1;
+                note_error(sc);
             }
             var target = d.next;
             if (target < (*sc).p + 1) {
@@ -931,7 +944,7 @@ fn scan_string(sc: *mut Scan) -> void {
         lx_bump(sc);
     }
     // E0102 unterminated string literal（到文件尾）
-    (*sc).errors = (*sc).errors + 1;
+    note_error(sc);
     emit(sc, T_STRING_LIT, start, sl, sc0);
 }
 
@@ -947,14 +960,14 @@ fn scan_char(sc: *mut Scan) -> void {
     lx_bump(sc); // 开引号
     if ((*sc).p >= (*sc).n or at(src, (*sc).p) == 10) {
         // E0102 unterminated character literal
-        (*sc).errors = (*sc).errors + 1;
+        note_error(sc);
         emit(sc, T_CHAR_LIT, start, sl, sc0);
         return;
     }
     if (at(src, (*sc).p) == 39) {
         // E0103 empty character literal
         lx_bump(sc);
-        (*sc).errors = (*sc).errors + 1;
+        note_error(sc);
         emit(sc, T_CHAR_LIT, start, sl, sc0);
         return;
     }
@@ -962,11 +975,11 @@ fn scan_char(sc: *mut Scan) -> void {
         let d = decode_escape(src, (*sc).p);
         if (not d.valid) {
             // E0103 invalid escape sequence in character literal
-            (*sc).errors = (*sc).errors + 1;
+            note_error(sc);
         }
         if (d.valid and d.len != 1) {
             // E0103 character literal escape must decode to a single byte
-            (*sc).errors = (*sc).errors + 1;
+            note_error(sc);
         }
         var target = d.next;
         if (target < (*sc).p + 1) {
@@ -978,7 +991,7 @@ fn scan_char(sc: *mut Scan) -> void {
     } else {
         if (at(src, (*sc).p) >= 128) {
             // E0103 character literal must be a single-byte (ASCII) character
-            (*sc).errors = (*sc).errors + 1;
+            note_error(sc);
         }
         lx_bump(sc);
     }
@@ -989,12 +1002,12 @@ fn scan_char(sc: *mut Scan) -> void {
     }
     if ((*sc).p >= (*sc).n or at(src, (*sc).p) == 10) {
         // E0102 unterminated character literal
-        (*sc).errors = (*sc).errors + 1;
+        note_error(sc);
         emit(sc, T_CHAR_LIT, start, sl, sc0);
         return;
     }
     // E0103 character literal must contain exactly one character
-    (*sc).errors = (*sc).errors + 1;
+    note_error(sc);
     while ((*sc).p < (*sc).n and at(src, (*sc).p) != 39 and at(src, (*sc).p) != 10) {
         lx_bump(sc);
     }
@@ -1052,11 +1065,11 @@ fn scan_number(sc: *mut Scan) -> void {
             }
             if (not any) {
                 // E0103 integer literal has no digits after base prefix
-                (*sc).errors = (*sc).errors + 1;
+                note_error(sc);
             }
             if (any and bad) {
                 // E0103 invalid digit in base-N integer literal
-                (*sc).errors = (*sc).errors + 1;
+                note_error(sc);
             }
             emit(sc, T_INT_LIT, start, sl, sc0);
             return;
@@ -1095,7 +1108,7 @@ fn scan_number(sc: *mut Scan) -> void {
             lx_bump(sc);
         }
         // E0103 malformed numeric literal
-        (*sc).errors = (*sc).errors + 1;
+        note_error(sc);
     }
     if (is_float) {
         emit(sc, T_FLOAT_LIT, start, sl, sc0);
@@ -1137,12 +1150,12 @@ fn scan_non_ascii(sc: *mut Scan) -> void {
     let k = seq_len(c);
     if (k == 0) {
         // E0101 invalid UTF-8 byte in source
-        (*sc).errors = (*sc).errors + 1;
+        note_error(sc);
         lx_bump(sc);
         return;
     }
     // E0101 invalid UTF-8 sequence / illegal non-ASCII character outside a literal or comment
-    (*sc).errors = (*sc).errors + 1;
+    note_error(sc);
     var i: usize = 0;
     while (i < k) {
         lx_bump(sc);
@@ -1182,7 +1195,7 @@ fn scan_punct(sc: *mut Scan) -> void {
         return;
     }
     // E0101 illegal character
-    (*sc).errors = (*sc).errors + 1;
+    note_error(sc);
     lx_bump(sc);
 }
 
@@ -1248,6 +1261,8 @@ fn scan_all(src: str, quiet: bool, out: *mut Tok, cap: usize) -> ScanOut {
         stat: 0,
         newlines: 0,
         errors: 0,
+        err_line: 0,
+        err_col: 0,
         quiet: quiet,
         keep: cap > 0,
         out: out,
@@ -1258,7 +1273,9 @@ fn scan_all(src: str, quiet: bool, out: *mut Tok, cap: usize) -> ScanOut {
         toks: st.toks,
         stat: st.stat,
         newlines: st.newlines,
-        errors: st.errors
+        errors: st.errors,
+        err_line: st.err_line,
+        err_col: st.err_col
     };
 }
 
@@ -1297,6 +1314,18 @@ pub fn lex_into(src: str, out: *mut Tok, cap: usize, errs: *mut usize) -> usize 
     let r = scan_all(src, true, out, cap);
     if (r.errors > 0) {
         (*errs) = r.errors;
+    }
+    return r.toks;
+}
+
+/// 同 `lex_into`，额外回传**第一条**词法诊断的 1-based 行列（无诊断时不写）。
+pub fn lex_into_diag(src: str, out: *mut Tok, cap: usize, errs: *mut usize, err_line: *mut usize,
+    err_col: *mut usize) -> usize {
+    let r = scan_all(src, true, out, cap);
+    if (r.errors > 0) {
+        (*errs) = r.errors;
+        (*err_line) = r.err_line;
+        (*err_col) = r.err_col;
     }
     return r.toks;
 }

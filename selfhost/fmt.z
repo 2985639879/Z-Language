@@ -5,8 +5,9 @@ module main;
 //   zfmt <path>           格式化并写到 stdout（不修改输入）
 //   zfmt --write <path>   格式化成功后原子语义之外的直接写回（失败不写）
 //
-// 尚未覆盖的语法由 std.selffmt 具名拒绝；CLI 只报告 E0903 并非零退出，
-// 因此测量脚本不会把“输出了不同内容”误记为成功。
+// 尚未覆盖的语法由 std.selffmt 具名拒绝；CLI 报告带行列的细分诊断
+// （E0903a 词法 / E0903b 深度结构 / E0903c 输出预算 / E0903 未支持形态），
+// 并非零退出，因此测量脚本不会把“输出了不同内容”误记为成功。
 
 import std.fs;
 import std.io;
@@ -16,6 +17,58 @@ import std.text;
 
 fn is_write_flag(arg: str) -> bool {
     return text.eql(arg, "--write");
+}
+
+// io 只有整行 eprintln；诊断在本地缓冲拼好后一次输出（始终走 stderr）。
+fn append_str(buf: *mut u8, len: *mut usize, s: str) -> void {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        *(buf + (*len)) = s[i];
+        (*len) += 1;
+        i += 1;
+    }
+}
+
+fn append_usize(buf: *mut u8, len: *mut usize, n0: usize) -> void {
+    var digits_raw = @alloc(32) catch |e| {
+        return;
+    };
+    var digits: *mut u8 = digits_raw as *mut u8;
+    var n = n0;
+    var d: usize = 0;
+    if (n == 0) {
+        *(digits) = 48;
+        d = 1;
+    }
+    while (n > 0) {
+        *(digits + d) = 48 + ((n % 10) as u8);
+        d += 1;
+        n = n / 10;
+    }
+    while (d > 0) {
+        d -= 1;
+        *(buf + (*len)) = *(digits + d);
+        (*len) += 1;
+    }
+}
+
+fn report(code: str, msg: str, line: usize, col: usize) -> void {
+    var raw = @alloc(512) catch |e| {
+        io.eprintln("error[E0903c]: zfmt: diagnostic allocation failed");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var len: usize = 0;
+    append_str(buf, &mut len, "error[");
+    append_str(buf, &mut len, code);
+    append_str(buf, &mut len, "]: ");
+    append_str(buf, &mut len, msg);
+    append_str(buf, &mut len, " at ");
+    append_usize(buf, &mut len, line);
+    append_str(buf, &mut len, ":");
+    append_usize(buf, &mut len, col);
+    append_str(buf, &mut len, " (no output written)");
+    io.eprintln(selffmt.result_str(buf, len));
 }
 
 fn main() -> i32 {
@@ -36,13 +89,21 @@ fn main() -> i32 {
     };
     let cap = @len(src) * 4 + 4096;
     var raw = @alloc(cap) catch |e| {
-        io.eprintln("error[E0903]: zfmt: output allocation failed");
+        report("E0903c", "zfmt: output allocation failed", 1, 1);
         return 1;
     };
     var out: *mut u8 = raw as *mut u8;
-    let len = selffmt.format_source(src, out, cap) catch |e| {
-        io.eprintln(
-            "error[E0903]: zfmt: unsupported or invalid source shape (no output written)");
+    var diag = selffmt.FmtDiag { code: 0, line: 1, col: 1 };
+    let len = selffmt.format_diag(src, out, cap, &mut diag) catch |e| {
+        if (diag.code == 1) {
+            report("E0903a", "zfmt: lexical error", diag.line, diag.col);
+        } else if (diag.code == 2) {
+            report("E0903b", "zfmt: nesting/structure error", diag.line, diag.col);
+        } else if (diag.code == 3) {
+            report("E0903c", "zfmt: output budget exceeded", diag.line, diag.col);
+        } else {
+            report("E0903", "zfmt: unsupported source shape", diag.line, diag.col);
+        }
         return 1;
     };
     if (write_back) {

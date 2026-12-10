@@ -16685,3 +16685,40 @@ sh tools/fmt_parity.sh                  # 幂等率测量
 - `z fmt --formatter=self` **显式分派**（参照 lexer/parser 的 **oracle-only** 模式：旁路双跑、逐字节比对、差异即响亮失败 ✓）
 - 幂等率扩到 `std/algorithms`、`tests/negative`、非规范与 **双 pass 差分**
 - 把当前统一 `E0903` 细分为 lexical / depth / output-budget 诊断 ✓
+
+## 附 689：M3-315（2026-12-10）— **Z 版 fmt 第二片**：幂等面 149/149 + 双 pass 差分 + 诊断细分
+
+### 一、能力
+
+- **`tools/fmt_parity.sh`** 重写：语料四组分别报告真实 `identical / differs` ——
+  `tests/cases`、`examples`、`std/algorithms/*.z`、`tests/negative/*.z`（按“参考已格式化”判定；
+  `std/algorithms` 目前只有 `registry.md`，无 `.z` 文件，corpus=0，glob 就绪）；differs/rejected 逐文件列出，
+  差异>0 时非零退出 ✓
+- **双 pass 差分 `--double`**：对语料**每个**文件各跑一遍参考 `z fmt` 与 `zfmt --write`，
+  两路输出必须逐字节一致；一边拒绝一边接受或输出不同 → 响亮失败（非零 rc + diff/错误行）；
+  两边都拒绝记 `both-rejected` 不算通过 ✓
+- **诊断细分**：`E0903a` 词法 / `E0903b` 深度·结构 / `E0903c` 输出预算 / 保留 `E0903`
+  （尚未支持的形态，具名拒绝），**每条都带 1-based 行列**：
+  `selflex.lex_into_diag` 回传第一条词法诊断行列（17 处计数点统一走 `note_error`），
+  `selffmt.FmtDiag{code,line,col}` + `format_diag` 定位入口，CLI 把行列渲染进 stderr ✓
+
+### 二、实测（本轮命令与真实输出）
+
+| 项 | 结果 |
+|---|---|
+| **幂等对齐（默认模式）** | tests/cases **57/0**、examples **9/0**、std/algorithms **0/0**（corpus 0）、tests/negative **83/0** ⇒ 合计 **identical 149 / differs 0**（reference-formatted 149/149，rejected 0）✅ |
+| **双 pass 差分** | 同四组逐组 **identical/differs 57/9/0/83，differs 0**（both-rejected 0 / corpus 149），rc=0 ✅ |
+| 非规范输入差分 | 手工非规范样本 `fn main()->i32{...}` 参考 fmt vs zfmt 逐字节一致 ✅ |
+| 诊断示例 | 未闭合字符串 `E0903a at 2:26`；不平衡 `}` / EOF 未闭合块 `E0903b at 3:1`；超预算展开 `E0903c at 1:548`，均 rc=1、stdout 0 字节 ✅ |
+| `z check std/selffmt.z` / 自身格式 | ok / `z fmt --check` 零改动 ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅（本轮我独立跑）|
+| 自举验证 / 定点 | selfhost-validate **126 identical / 0 differs / 1 skipped**；独立目录三阶段 **rc=0/0/0，`cmp` FIXPOINT OK（2341604 B）** ✅ |
+| docs / fmt_check / fib | PASS / **OK (421 files)** / **PASS (22 条)** ✅ |
+| std/*.z 旁证 | 42 组 std 根文件双 pass 差分：identical 59 / differs 0 / 拒绝 0（未入脚本语料，仅作旁证）✅ |
+
+### 三、边界与下一片建议
+
+本轮**未切换**默认 `z fmt`、未碰 `compiler/src/*`；`zfmt` 拒绝深度/展开超预算的大文件（参考可格式化，
+zfmt 具名 E0903b/c 拒绝），属显式预算边界，不进语料不标 ok。
+下一片建议：`z fmt --formatter=self` oracle-only 显式分派；把 `std/*.z`（42 个，已旁证全绿）正式纳入
+parity 语料；`E0903b/c` 的行列定位已在 CLI 层验证，后续可加进 `tests/negative` 风格的固化用例。

@@ -6,7 +6,8 @@
 //! `std.selflex` 的 token 流。当前覆盖普通语句块、声明体、match、注释、泛型与
 //! 一元/二元运算符间距、100 列换行，以及内联/多行结构体和数组字面量。
 //! 遇到尚未覆盖或无效的形态返回 `error.unsupported`，CLI 具名报告 E0903，
-//! 绝不把不同输出标为 ok。
+//! 绝不把不同输出标为 ok。诊断细分：`E0903a` 词法、`E0903b` 深度/结构、
+//! `E0903c` 输出预算；均带 1-based 行列定位（见 `format_source_diag`）。
 
 import std.obs_rt;
 import std.selflex;
@@ -18,6 +19,21 @@ error FmtError {
     nesting_too_deep
     unsupported
     lexical
+}
+
+/// 诊断类别：0 无、1 词法（E0903a）、2 深度/结构（E0903b）、
+/// 3 输出预算（E0903c）、4 尚未支持的形态（保留 E0903 具名拒绝）。
+const SF_DIAG_NONE: usize = 0;
+const SF_DIAG_LEXICAL: usize = 1;
+const SF_DIAG_DEPTH: usize = 2;
+const SF_DIAG_BUDGET: usize = 3;
+const SF_DIAG_UNSUPPORTED: usize = 4;
+
+/// 格式化失败的定位诊断：类别 + 1-based 行列（列按码点计，与 selflex 一致）。
+pub struct FmtDiag {
+    code: usize
+    line: usize
+    col: usize
 }
 
 const SF_T_INT: usize = 0;
@@ -191,6 +207,8 @@ struct F {
     pending_catch_stmt: bool
     pend_finish_after_comment: bool
     in_member_type: bool
+    cur_off: usize
+    diag_code: usize
 }
 
 fn is_comment(tag: usize) -> bool {
@@ -221,6 +239,7 @@ fn fmt_tok_text(f: *mut F, i: usize) -> str {
 
 fn out_byte(f: *mut F, b: u8) -> FmtError!void {
     if ((*f).out_len >= (*f).out_cap) {
+        (*f).diag_code = SF_DIAG_BUDGET;
         return error.output_overflow;
     }
     * ((*f).out + (*f).out_len) = b;
@@ -239,6 +258,7 @@ fn out_text(f: *mut F, s: str) -> FmtError!void {
 
 fn line_byte(f: *mut F, b: u8) -> FmtError!void {
     if ((*f).line_len >= (*f).line_cap) {
+        (*f).diag_code = SF_DIAG_BUDGET;
         return error.output_overflow;
     }
     * ((*f).line + (*f).line_len) = b;
@@ -752,6 +772,7 @@ fn emit_token(f: *mut F, i: usize, unary: bool) -> FmtError!void {
 
 fn push_pending(f: *mut F, kind: usize, is_stmt: bool) -> FmtError!void {
     if ((*f).pending_len >= MAX_DEPTH) {
+        (*f).diag_code = SF_DIAG_DEPTH;
         return error.nesting_too_deep;
     }
     * ((*f).pending + (*f).pending_len) = Pending { kind: kind, is_stmt: is_stmt };
@@ -1392,6 +1413,7 @@ fn handle_open_brace(f: *mut F, i: usize) -> FmtError!usize {
         try emit_token(f, i, false);
         try end_line(f);
         if ((*f).frame_len >= MAX_DEPTH) {
+            (*f).diag_code = SF_DIAG_DEPTH;
             return error.nesting_too_deep;
         }
         * ((*f).frames + (*f).frame_len) = BraceFrame {
@@ -1423,6 +1445,7 @@ fn handle_open_brace(f: *mut F, i: usize) -> FmtError!usize {
         try emit_token(f, i, false);
         try end_line(f);
         if ((*f).frame_len >= MAX_DEPTH) {
+            (*f).diag_code = SF_DIAG_DEPTH;
             return error.nesting_too_deep;
         }
         * ((*f).frames + (*f).frame_len) = BraceFrame {
@@ -1445,6 +1468,7 @@ fn handle_open_brace(f: *mut F, i: usize) -> FmtError!usize {
     try emit_token(f, i, false);
     try end_line(f);
     if ((*f).frame_len >= MAX_DEPTH) {
+        (*f).diag_code = SF_DIAG_DEPTH;
         return error.nesting_too_deep;
     }
     * ((*f).frames + (*f).frame_len) = frame;
@@ -1458,7 +1482,9 @@ fn handle_close_brace(f: *mut F, i: usize) -> FmtError!usize {
         try end_line(f);
     }
     if ((*f).frame_len == 0) {
-        return error.unsupported;
+        // 多余的 `}`：结构不平衡，归入 E0903b（depth/structure）。
+        (*f).diag_code = SF_DIAG_DEPTH;
+        return error.nesting_too_deep;
     }
     (*f).frame_len -= 1;
     let frame = *((*f).frames + (*f).frame_len);
@@ -1503,6 +1529,7 @@ fn step_inline(f: *mut F, i: usize) -> FmtError!usize {
         try emit_token(f, i, false);
         (*f).brace_no_space = false;
         if ((*f).inline_depth >= MAX_INLINE) {
+            (*f).diag_code = SF_DIAG_DEPTH;
             return error.nesting_too_deep;
         }
         (*f).inline_depth += 1;
@@ -1555,6 +1582,7 @@ fn run_fmt(f: *mut F) -> FmtError!void {
     var i: usize = 0;
     while (i < (*f).n) {
         let tag = tok(f, i).tag;
+        (*f).cur_off = tok(f, i).off;
         if ((*f).inline_depth > 0) {
             i = try step_inline(f, i);
             continue;
@@ -1584,35 +1612,75 @@ fn run_fmt(f: *mut F) -> FmtError!void {
     }
     if ((*f).frame_len != 0 or (*f).inline_depth != 0 or (*f).pending_len != 0 or (*f).
         paren_depth != 0 or (*f).bracket_depth != 0 or (*f).angle_depth != 0) {
-        return error.unsupported;
+        // EOF 时结构未闭合：E0903b（depth/structure），定位到文件尾。
+        (*f).cur_off = @len((*f).src);
+        (*f).diag_code = SF_DIAG_DEPTH;
+        return error.nesting_too_deep;
     }
     try end_line(f);
     return;
 }
 
-/// 格式化 `src`，把结果写入调用方缓冲并返回字节数。
-/// 尚未支持的形态返回 `error.unsupported`；调用方不得使用此时缓冲里的前缀。
-pub fn format_source(src: str, out: *mut u8, out_cap: usize) -> FmtError!usize {
+/// 由字节偏移计算 1-based 行列（列按码点计，与 selflex 的 `lx_bump` 口径一致）。
+fn diag_position(src: str, off: usize, diag: *mut FmtDiag) -> void {
+    var end = off;
+    if (end > @len(src)) {
+        end = @len(src);
+    }
+    var line: usize = 1;
+    var col: usize = 1;
+    var i: usize = 0;
+    while (i < end) {
+        let b = src[i];
+        if (b == 10) {
+            line += 1;
+            col = 1;
+        } else if ((b & 192) != 128) {
+            col += 1;
+        }
+        i += 1;
+    }
+    (*diag).line = line;
+    (*diag).col = col;
+    return;
+}
+
+/// 带定位诊断的格式化入口。失败时 `diag` 给出类别（E0903a/b/c 或保留的
+/// E0903）与 1-based 行列；调用方不得使用此时缓冲里的前缀。
+pub fn format_diag(src: str, out: *mut u8, out_cap: usize, diag: *mut FmtDiag) -> FmtError!usize {
+    (*diag).code = SF_DIAG_NONE;
+    (*diag).line = 1;
+    (*diag).col = 1;
     let alloc_size = @len(src) + 1;
     var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        (*diag).code = SF_DIAG_BUDGET;
         return error.out_of_memory;
     };
     var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
     var errs: usize = 0;
-    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    var lex_line: usize = 1;
+    var lex_col: usize = 1;
+    let n = selflex.lex_into_diag(src, toks, alloc_size, &mut errs, &mut lex_line, &mut lex_col);
     if (errs != 0) {
+        (*diag).code = SF_DIAG_LEXICAL;
+        (*diag).line = lex_line;
+        (*diag).col = lex_col;
         return error.lexical;
     }
     var line_raw = @alloc(@len(src) + 1024) catch |e| {
+        (*diag).code = SF_DIAG_BUDGET;
         return error.out_of_memory;
     };
     var frames_raw = @alloc(MAX_DEPTH * 64) catch |e| {
+        (*diag).code = SF_DIAG_BUDGET;
         return error.out_of_memory;
     };
     var pending_raw = @alloc(MAX_DEPTH * 16) catch |e| {
+        (*diag).code = SF_DIAG_BUDGET;
         return error.out_of_memory;
     };
     var inline_raw = @alloc(MAX_INLINE * 24) catch |e| {
+        (*diag).code = SF_DIAG_BUDGET;
         return error.out_of_memory;
     };
     var f = F {
@@ -1654,10 +1722,23 @@ pub fn format_source(src: str, out: *mut u8, out_cap: usize) -> FmtError!usize {
         pending_else_stmt: false,
         pending_catch_stmt: false,
         pend_finish_after_comment: false,
-        in_member_type: false
+        in_member_type: false,
+        cur_off: 0,
+        diag_code: SF_DIAG_UNSUPPORTED
     };
-    try run_fmt(&mut f);
+    run_fmt(&mut f) catch |e| {
+        (*diag).code = f.diag_code;
+        diag_position(src, f.cur_off, diag);
+        return e;
+    };
     return f.out_len;
+}
+
+/// 格式化 `src`，把结果写入调用方缓冲并返回字节数（不需要定位诊断的旧入口）。
+/// 尚未支持的形态返回 `error.unsupported`；调用方不得使用此时缓冲里的前缀。
+pub fn format_source(src: str, out: *mut u8, out_cap: usize) -> FmtError!usize {
+    var diag = FmtDiag { code: SF_DIAG_NONE, line: 1, col: 1 };
+    return format_diag(src, out, out_cap, &mut diag);
 }
 
 /// 把调用方缓冲中的格式化结果包装为 `str` 视图。
