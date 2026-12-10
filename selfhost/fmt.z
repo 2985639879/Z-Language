@@ -1,0 +1,57 @@
+module main;
+
+// M2：Z 版 `z fmt` 的第一片 CLI。
+//
+//   zfmt <path>           格式化并写到 stdout（不修改输入）
+//   zfmt --write <path>   格式化成功后原子语义之外的直接写回（失败不写）
+//
+// 尚未覆盖的语法由 std.selffmt 具名拒绝；CLI 只报告 E0903 并非零退出，
+// 因此测量脚本不会把“输出了不同内容”误记为成功。
+
+import std.fs;
+import std.io;
+import std.process;
+import std.selffmt;
+import std.text;
+
+fn is_write_flag(arg: str) -> bool {
+    return text.eql(arg, "--write");
+}
+
+fn main() -> i32 {
+    let argc = process.proc_argc();
+    var write_back = false;
+    var path_index: usize = 1;
+    if (argc == 3 and is_write_flag(process.proc_arg(1))) {
+        write_back = true;
+        path_index = 2;
+    } else if (argc != 2) {
+        io.eprintln("usage: zfmt [--write] <path>");
+        return 2;
+    }
+    let path = process.proc_arg(path_index);
+    let src = fs.fs_read_file(path) catch |e| {
+        io.eprintln("error[E0901]: zfmt: cannot read input file");
+        return 1;
+    };
+    let cap = @len(src) * 4 + 4096;
+    var raw = @alloc(cap) catch |e| {
+        io.eprintln("error[E0903]: zfmt: output allocation failed");
+        return 1;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    let len = selffmt.format_source(src, out, cap) catch |e| {
+        io.eprintln(
+            "error[E0903]: zfmt: unsupported or invalid source shape (no output written)");
+        return 1;
+    };
+    if (write_back) {
+        fs.fs_write_file(path, out, len) catch |e| {
+            io.eprintln("error[E0901]: zfmt: cannot write output file");
+            return 1;
+        };
+    } else {
+        io.print(selffmt.result_str(out, len));
+    }
+    return 0;
+}

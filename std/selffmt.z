@@ -1,0 +1,1666 @@
+#![unsafe]
+
+//! Z 版 `z fmt`（M2 第一片）：token 驱动的保守格式化器。
+//!
+//! 本入口只接受 `.z` 源码，不复用 parser，也不直接扫描空白；所有排版决策都基于
+//! `std.selflex` 的 token 流。当前覆盖普通语句块、声明体、match、注释、泛型与
+//! 一元/二元运算符间距、100 列换行，以及内联/多行结构体和数组字面量。
+//! 遇到尚未覆盖或无效的形态返回 `error.unsupported`，CLI 具名报告 E0903，
+//! 绝不把不同输出标为 ok。
+
+import std.obs_rt;
+import std.selflex;
+import std.text;
+
+error FmtError {
+    out_of_memory
+    output_overflow
+    nesting_too_deep
+    unsupported
+    lexical
+}
+
+const SF_T_INT: usize = 0;
+const SF_T_FLOAT: usize = 1;
+const SF_T_STRING: usize = 2;
+const SF_T_CHAR: usize = 3;
+const SF_T_IDENT: usize = 4;
+const SF_T_MODULE: usize = 5;
+const SF_T_IMPORT: usize = 6;
+const SF_T_AS: usize = 7;
+const SF_T_CONST: usize = 8;
+const SF_T_FN: usize = 9;
+const SF_T_PUB: usize = 10;
+const SF_T_EXTERN: usize = 11;
+const SF_T_STRUCT: usize = 12;
+const SF_T_CLASS: usize = 13;
+const SF_T_INTERFACE: usize = 14;
+const SF_T_IMPL: usize = 15;
+const SF_T_ENUM: usize = 16;
+const SF_T_LET: usize = 17;
+const SF_T_VAR: usize = 18;
+const SF_T_MUT: usize = 19;
+const SF_T_SELF: usize = 20;
+const SF_T_SELF_TYPE: usize = 21;
+const SF_T_IF: usize = 22;
+const SF_T_ELSE: usize = 23;
+const SF_T_WHILE: usize = 24;
+const SF_T_FOR: usize = 25;
+const SF_T_IN: usize = 26;
+const SF_T_MATCH: usize = 27;
+const SF_T_RETURN: usize = 28;
+const SF_T_DEFER: usize = 31;
+const SF_T_TRY: usize = 32;
+const SF_T_CATCH: usize = 33;
+const SF_T_ORELSE: usize = 34;
+const SF_T_NULL: usize = 35;
+const SF_T_TRUE: usize = 36;
+const SF_T_FALSE: usize = 37;
+const SF_T_AND: usize = 38;
+const SF_T_OR: usize = 39;
+const SF_T_NOT: usize = 40;
+const SF_T_COMPTIME: usize = 41;
+const SF_T_UNSAFE: usize = 42;
+const SF_T_DYN: usize = 47;
+const SF_T_SHARED: usize = 48;
+const SF_T_NEWLINE: usize = 50;
+const SF_T_LINE_COMMENT: usize = 51;
+const SF_T_DOC_COMMENT: usize = 52;
+const SF_T_BLOCK_COMMENT: usize = 53;
+const SF_T_LPAREN: usize = 54;
+const SF_T_RPAREN: usize = 55;
+const SF_T_LBRACE: usize = 56;
+const SF_T_RBRACE: usize = 57;
+const SF_T_LBRACKET: usize = 58;
+const SF_T_RBRACKET: usize = 59;
+const SF_T_COMMA: usize = 60;
+const SF_T_COLON: usize = 61;
+const SF_T_SEMI: usize = 62;
+const SF_T_DOT: usize = 63;
+const SF_T_DOTDOT: usize = 64;
+const SF_T_DOTQ: usize = 65;
+const SF_T_QUESTION: usize = 66;
+const SF_T_BANG: usize = 67;
+const SF_T_PLUS: usize = 68;
+const SF_T_MINUS: usize = 69;
+const SF_T_STAR: usize = 70;
+const SF_T_SLASH: usize = 71;
+const SF_T_PERCENT: usize = 72;
+const SF_T_AMP: usize = 73;
+const SF_T_PIPE: usize = 74;
+const SF_T_CARET: usize = 75;
+const SF_T_TILDE: usize = 76;
+const SF_T_EQ: usize = 77;
+const SF_T_EQEQ: usize = 78;
+const SF_T_BANGEQ: usize = 79;
+const SF_T_LT: usize = 80;
+const SF_T_LTEQ: usize = 81;
+const SF_T_GT: usize = 82;
+const SF_T_GTEQ: usize = 83;
+const SF_T_LTLT: usize = 84;
+const SF_T_GTGT: usize = 85;
+const SF_T_LTLTEQ: usize = 86;
+const SF_T_GTGTEQ: usize = 87;
+const SF_T_ARROW: usize = 88;
+const SF_T_FATARROW: usize = 89;
+const SF_T_AT: usize = 90;
+const SF_T_HASH: usize = 91;
+const SF_T_PLUSEQ: usize = 92;
+const SF_T_MINUSEQ: usize = 93;
+const SF_T_STAREQ: usize = 94;
+const SF_T_SLASHEQ: usize = 95;
+const SF_T_PERCENTEQ: usize = 96;
+const SF_T_AMPEQ: usize = 97;
+const SF_T_PIPEEQ: usize = 98;
+const SF_T_CARETEQ: usize = 99;
+const SF_T_NONE: usize = 1000000;
+const MAX_DEPTH: usize = 64;
+const MAX_INLINE: usize = 32;
+const MAX_WIDTH: usize = 100;
+
+const K_STMT: usize = 0;
+const K_DECL: usize = 1;
+const K_MATCH: usize = 2;
+const K_STRUCT_INIT: usize = 3;
+const K_ARRAY: usize = 4;
+
+const C_IF: usize = 0;
+const C_WHILE: usize = 1;
+const C_FOR: usize = 2;
+const C_MATCH: usize = 3;
+const C_UNSAFE: usize = 4;
+const C_TRY: usize = 5;
+const C_ELSE: usize = 6;
+const C_CATCH: usize = 7;
+const C_DEFER: usize = 8;
+const C_FN: usize = 9;
+const C_DECL: usize = 10;
+
+struct BraceFrame {
+    kind: usize
+    is_stmt: bool
+    error_set: bool
+    pending_floor: usize
+    paren_at_open: usize
+    bracket_at_open: usize
+    angle_at_open: usize
+}
+
+struct Pending {
+    kind: usize
+    is_stmt: bool
+}
+
+struct F {
+    src: str
+    toks: *mut selflex.Tok
+    n: usize
+    out: *mut u8
+    out_cap: usize
+    out_len: usize
+    line: *mut u8
+    line_cap: usize
+    line_len: usize
+    line_width: usize
+    line_first: usize
+    frames: *mut BraceFrame
+    frame_len: usize
+    pending: *mut Pending
+    pending_len: usize
+    paren_depth: usize
+    bracket_depth: usize
+    angle_depth: usize
+    inline_depth: usize
+    inline_pad: u64
+    inline_struct: u64
+    inline_paren: *mut usize
+    inline_bracket: *mut usize
+    inline_angle: *mut usize
+    pending_inline_pad: bool
+    pending_newlines: usize
+    at_start: bool
+    last_line_opens_block: bool
+    prev: usize
+    prev_prev: usize
+    prev_unary: bool
+    prev_unary_soft: bool
+    capture_open: bool
+    brace_no_space: bool
+    at_stmt_start: bool
+    pending_else_stmt: bool
+    pending_catch_stmt: bool
+    pend_finish_after_comment: bool
+    in_member_type: bool
+}
+
+fn is_comment(tag: usize) -> bool {
+    return tag == SF_T_LINE_COMMENT or tag == SF_T_DOC_COMMENT or tag == SF_T_BLOCK_COMMENT;
+}
+
+fn width_of(s: str) -> usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < @len(s)) {
+        if ((s[i] & 192) != 128) {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn tok(f: *F, i: usize) -> selflex.Tok {
+    return *(((*f).toks + i));
+}
+
+fn fmt_tok_text(f: *mut F, i: usize) -> str {
+    let t = tok(f, i);
+    let base = (&mut (*f).src[0]) as *mut u8;
+    return selflex.substr_ptr(base, t.off, t.off + t.len);
+}
+
+fn out_byte(f: *mut F, b: u8) -> FmtError!void {
+    if ((*f).out_len >= (*f).out_cap) {
+        return error.output_overflow;
+    }
+    * ((*f).out + (*f).out_len) = b;
+    (*f).out_len += 1;
+    return;
+}
+
+fn out_text(f: *mut F, s: str) -> FmtError!void {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        try out_byte(f, s[i]);
+        i += 1;
+    }
+    return;
+}
+
+fn line_byte(f: *mut F, b: u8) -> FmtError!void {
+    if ((*f).line_len >= (*f).line_cap) {
+        return error.output_overflow;
+    }
+    * ((*f).line + (*f).line_len) = b;
+    (*f).line_len += 1;
+    return;
+}
+
+fn line_text(f: *mut F, s: str) -> FmtError!void {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        try line_byte(f, s[i]);
+        i += 1;
+    }
+    return;
+}
+
+fn continuation_level(f: *F) -> usize {
+    var extra: usize = 0;
+    if ((*f).paren_depth + (*f).bracket_depth + (*f).angle_depth > 0) {
+        extra = 1;
+    }
+    return (*f).frame_len + extra;
+}
+
+fn ensure_line_start(f: *mut F) -> FmtError!void {
+    if ((*f).line_len != 0) {
+        return;
+    }
+    if ((*f).pending_newlines >= 2 and not (*f).at_start and not (*f).last_line_opens_block) {
+        try out_byte(f, 10);
+    }
+    (*f).pending_newlines = 0;
+    var i: usize = 0;
+    while (i < continuation_level(f) * 4) {
+        try out_byte(f, 32);
+        i += 1;
+    }
+    return;
+}
+
+fn force_line_start(f: *mut F) -> FmtError!void {
+    if ((*f).line_len != 0) {
+        return;
+    }
+    (*f).pending_newlines = 0;
+    var i: usize = 0;
+    while (i < (*f).frame_len * 4) {
+        try out_byte(f, 32);
+        i += 1;
+    }
+    return;
+}
+
+fn append_text(f: *mut F, s: str) -> FmtError!void {
+    if ((*f).line_len == 0) {
+        try ensure_line_start(f);
+    }
+    try line_text(f, s);
+    (*f).line_width += width_of(s);
+    return;
+}
+
+fn append_punct(f: *mut F, b: u8) -> FmtError!void {
+    if ((*f).line_len == 0) {
+        try ensure_line_start(f);
+    }
+    try line_byte(f, b);
+    (*f).line_width += 1;
+    return;
+}
+
+fn end_line(f: *mut F) -> FmtError!void {
+    if ((*f).line_len == 0) {
+        return;
+    }
+    var end = (*f).line_len;
+    while (end > 0) {
+        let c = *((*f).line + end - 1);
+        if (c == 32 or c == 9 or c == 13) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    var i: usize = 0;
+    while (i < end) {
+        try out_byte(f, *((*f).line + i));
+        i += 1;
+    }
+    try out_byte(f, 10);
+    (*f).last_line_opens_block = end > 0 and *((*f).line + end - 1) == 123;
+    (*f).at_start = false;
+    (*f).line_len = 0;
+    (*f).line_width = 0;
+    (*f).line_first = SF_T_NONE;
+    (*f).pending_newlines = 0;
+    (*f).pending_inline_pad = false;
+    return;
+}
+
+fn set_prev(f: *mut F, tag: usize, unary: bool) -> void {
+    (*f).prev_prev = (*f).prev;
+    (*f).prev = tag;
+    (*f).prev_unary = unary;
+    (*f).prev_unary_soft = false;
+    return;
+}
+
+fn top_kind(f: *F) -> usize {
+    if ((*f).frame_len == 0) {
+        return SF_T_NONE;
+    }
+    return (*((*f).frames + (*f).frame_len - 1)).kind;
+}
+
+fn directly_inside(f: *F, frame: BraceFrame) -> bool {
+    return (*f).paren_depth == frame.paren_at_open and (*f).bracket_depth == frame.bracket_at_open and (
+        *f).angle_depth == frame.angle_at_open;
+}
+
+fn pending_floor(f: *F) -> usize {
+    if ((*f).frame_len == 0) {
+        return 0;
+    }
+    return (*((*f).frames + (*f).frame_len - 1)).pending_floor;
+}
+
+fn finish_statement(f: *mut F) -> void {
+    (*f).pending_len = pending_floor(f);
+    (*f).at_stmt_start = true;
+    (*f).pending_else_stmt = false;
+    (*f).pending_catch_stmt = false;
+    (*f).in_member_type = false;
+    return;
+}
+
+fn reset_match_arm(f: *mut F) -> void {
+    (*f).pending_len = pending_floor(f);
+    (*f).at_stmt_start = true;
+    (*f).pending_else_stmt = false;
+    (*f).pending_catch_stmt = false;
+    return;
+}
+
+fn note_token(f: *mut F, tag: usize) -> void {
+    if (not (*f).at_stmt_start) {
+        return;
+    }
+    if (tag == SF_T_HASH or tag == SF_T_PUB or tag == SF_T_SHARED) {
+        return;
+    }
+    if ((*f).line_first == SF_T_HASH) {
+        return;
+    }
+    (*f).at_stmt_start = false;
+    return;
+}
+
+fn can_end_expr(tag: usize) -> bool {
+    if (tag == SF_T_IDENT or tag == SF_T_INT or tag == SF_T_FLOAT or tag == SF_T_STRING or tag
+        == SF_T_CHAR) {
+        return true;
+    }
+    if (tag == SF_T_TRUE or tag == SF_T_FALSE or tag == SF_T_NULL or tag == SF_T_SELF or tag ==
+        SF_T_SELF_TYPE) {
+        return true;
+    }
+    return tag == SF_T_RPAREN or tag == SF_T_RBRACKET or tag == SF_T_DOTQ or tag == SF_T_RBRACE;
+}
+
+fn is_binary_like(tag: usize) -> bool {
+    if (tag >= SF_T_PLUS and tag <= SF_T_CARETEQ) {
+        if (tag == SF_T_AT or tag == SF_T_HASH) {
+            return false;
+        }
+        return true;
+    }
+    return tag == SF_T_AND or tag == SF_T_OR or tag == SF_T_IN or tag == SF_T_ORELSE or tag == SF_T_CATCH or tag == SF_T_AS;
+}
+
+fn is_closer(tag: usize) -> bool {
+    return tag == SF_T_RPAREN or tag == SF_T_RBRACKET or tag == SF_T_RBRACE or tag == SF_T_GT or tag == SF_T_GTGT or tag == SF_T_COMMA or tag == SF_T_SEMI;
+}
+
+fn no_wrap_before(tag: usize) -> bool {
+    return tag == SF_T_LT or tag == SF_T_LPAREN or tag == SF_T_LBRACE or tag == SF_T_ARROW;
+}
+
+fn needs_space(f: *F, cur: usize) -> bool {
+    let prev = (*f).prev;
+    if (prev == SF_T_NONE) {
+        return false;
+    }
+    if ((*f).angle_depth > 0) {
+        if (cur == SF_T_GT or cur == SF_T_GTGT or cur == SF_T_LT or cur == SF_T_LPAREN) {
+            return false;
+        }
+        if (prev == SF_T_LT) {
+            return false;
+        }
+    }
+    if ((*f).inline_depth > 0 and prev == SF_T_LBRACE) {
+        let bit = (1 as u64) << ((*f).inline_depth - 1);
+        if (((*f).inline_pad & bit) == 0) {
+            return false;
+        }
+    }
+    if ((*f).capture_open) {
+        if (prev == SF_T_PIPE or cur == SF_T_PIPE) {
+            return false;
+        }
+    }
+    if (cur == SF_T_DOT) {
+        if (can_end_expr(prev)) {
+            return false;
+        }
+        return not (prev == SF_T_LPAREN or prev == SF_T_LBRACKET or prev == SF_T_AT or prev ==
+            SF_T_HASH or prev == SF_T_DOT or prev == SF_T_DOTDOT or prev == SF_T_DOTQ);
+    }
+    if (cur == SF_T_COMMA or cur == SF_T_SEMI or cur == SF_T_RPAREN or cur == SF_T_RBRACKET or
+        cur == SF_T_DOTQ or cur == SF_T_DOTDOT or cur == SF_T_COLON or cur == SF_T_RBRACE) {
+        return false;
+    }
+    if (prev == SF_T_LPAREN or prev == SF_T_LBRACKET or prev == SF_T_DOT or prev == SF_T_DOTDOT
+        or prev == SF_T_DOTQ or prev == SF_T_AT or prev == SF_T_HASH) {
+        return false;
+    }
+    if ((*f).prev_unary) {
+        if ((*f).prev_unary_soft) {
+            return false;
+        }
+        if (not is_binary_like(cur)) {
+            return false;
+        }
+    }
+    if (prev == SF_T_RBRACKET) {
+        if (cur == SF_T_IDENT or cur == SF_T_SELF_TYPE or cur == SF_T_MUT or cur == SF_T_CONST
+            or cur == SF_T_LBRACKET) {
+            return false;
+        }
+    }
+    if (cur == SF_T_LPAREN) {
+        return not (prev == SF_T_IDENT or prev == SF_T_RPAREN or prev == SF_T_RBRACKET or prev
+            == SF_T_SELF or prev == SF_T_DOTQ or prev == SF_T_GT or prev == SF_T_GTGT);
+    }
+    if (cur == SF_T_LBRACKET) {
+        return not (prev == SF_T_IDENT or prev == SF_T_RPAREN or prev == SF_T_RBRACKET or prev
+            == SF_T_DOTQ);
+    }
+    if (cur == SF_T_LBRACE) {
+        return not (*f).brace_no_space;
+    }
+    if (cur == SF_T_BANG and prev == SF_T_IDENT) {
+        return false;
+    }
+    if (cur == SF_T_QUESTION or cur == SF_T_BANG) {
+        return not (prev == SF_T_AMP or prev == SF_T_STAR or prev == SF_T_QUESTION or prev ==
+            SF_T_BANG);
+    }
+    return true;
+}
+
+fn no_break_type_adjacency(f: *F, tag: usize) -> bool {
+    let prev = (*f).prev;
+    if (prev == SF_T_NONE) {
+        return false;
+    }
+    if ((prev == SF_T_STAR or prev == SF_T_AMP) and (tag == SF_T_MUT or tag == SF_T_CONST)) {
+        return true;
+    }
+    if (prev == SF_T_MUT or prev == SF_T_CONST) {
+        let pp = (*f).prev_prev;
+        if (pp == SF_T_STAR or pp == SF_T_AMP) {
+            return tag == SF_T_IDENT or tag == SF_T_FN or tag == SF_T_LBRACKET;
+        }
+        return false;
+    }
+    if (prev == SF_T_ARROW) {
+        return tag == SF_T_IDENT or tag == SF_T_SELF_TYPE or tag == SF_T_FN or tag == SF_T_LPAREN or tag == SF_T_LBRACKET or tag == SF_T_STAR or tag == SF_T_AMP or tag == SF_T_MUT or tag == SF_T_CONST or tag == SF_T_QUESTION or tag == SF_T_BANG;
+    }
+    if (prev != SF_T_STAR) {
+        return false;
+    }
+    let pp = (*f).prev_prev;
+    let type_position = pp == SF_T_AS or pp == SF_T_COLON or pp == SF_T_COMMA or pp == SF_T_LPAREN or pp == SF_T_LBRACKET or pp == SF_T_ARROW or pp == SF_T_EQ or pp == SF_T_ORELSE or pp == SF_T_CATCH;
+    if (not type_position) {
+        return false;
+    }
+    return tag == SF_T_IDENT or tag == SF_T_FN or tag == SF_T_LBRACKET;
+}
+
+fn next_sig(f: *F, from: usize, skip_comments: bool) -> usize {
+    var j = from;
+    while (j < (*f).n) {
+        let tag = tok(f, j).tag;
+        if (tag == SF_T_NEWLINE) {
+            j += 1;
+            continue;
+        }
+        if (skip_comments and is_comment(tag)) {
+            j += 1;
+            continue;
+        }
+        return j;
+    }
+    return SF_T_NONE;
+}
+
+fn peek_skip_newlines(f: *F, from: usize) -> usize {
+    var j = from;
+    while (j < (*f).n and tok(f, j).tag == SF_T_NEWLINE) {
+        j += 1;
+    }
+    if (j >= (*f).n) {
+        return SF_T_NONE;
+    }
+    return tok(f, j).tag;
+}
+
+fn skip_newlines(f: *F, from: usize) -> usize {
+    var j = from;
+    while (j < (*f).n and tok(f, j).tag == SF_T_NEWLINE) {
+        j += 1;
+    }
+    return j;
+}
+
+fn maybe_swallow_semicolon(f: *F, from: usize) -> usize {
+    let j = skip_newlines(f, from);
+    if (j < (*f).n and tok(f, j).tag == SF_T_SEMI) {
+        return j + 1;
+    }
+    return from;
+}
+
+fn is_expr_continuation(tag: usize) -> bool {
+    if (tag == SF_T_SEMI or tag == SF_T_COMMA or tag == SF_T_RPAREN or tag == SF_T_RBRACKET or
+        tag == SF_T_DOT or tag == SF_T_DOTQ or tag == SF_T_LPAREN or tag == SF_T_LBRACKET) {
+        return true;
+    }
+    if (tag == SF_T_AS or tag == SF_T_ORELSE or tag == SF_T_CATCH or tag == SF_T_ELSE or tag ==
+        SF_T_AND or tag == SF_T_OR or tag == SF_T_IN or tag == SF_T_FATARROW or tag == SF_T_ARROW) {
+        return true;
+    }
+    return tag >= SF_T_PLUS and tag <= SF_T_CARETEQ and tag != SF_T_TILDE and tag != SF_T_AT and tag != SF_T_HASH;
+}
+
+fn expr_continues(f: *F, from: usize) -> bool {
+    let tag = peek_skip_newlines(f, from);
+    if (tag == SF_T_NONE) {
+        return false;
+    }
+    return is_expr_continuation(tag);
+}
+
+fn type_args_close_follows(f: *F, from: usize) -> bool {
+    let j = next_sig(f, from, true);
+    if (j == SF_T_NONE) {
+        return true;
+    }
+    let tag = tok(f, j).tag;
+    if (tag == SF_T_ARROW or tag == SF_T_EQ or tag == SF_T_COLON or tag == SF_T_COMMA or tag ==
+        SF_T_RPAREN or tag == SF_T_RBRACKET or tag == SF_T_RBRACE or tag == SF_T_QUESTION or tag ==
+        SF_T_BANG or tag == SF_T_DOT or tag == SF_T_LT or tag == SF_T_GT or tag == SF_T_GTGT or tag
+        == SF_T_SEMI or tag == SF_T_AS) {
+        return true;
+    }
+    return false;
+}
+
+fn is_type_args_open(f: *F, i: usize) -> bool {
+    if (i == 0) {
+        return false;
+    }
+    let prev = tok(f, i - 1).tag;
+    if (not (prev == SF_T_IDENT or prev == SF_T_SELF_TYPE or prev == SF_T_GT or prev ==
+        SF_T_GTGT or prev == SF_T_RBRACKET)) {
+        return false;
+    }
+    var depth: isize = 0;
+    var j = i;
+    var limit = i + 512;
+    if (limit >(*f).n) {
+        limit = (*f).n;
+    }
+    while (j < limit) {
+        let tag = tok(f, j).tag;
+        if (tag == SF_T_NEWLINE) {
+            j += 1;
+            continue;
+        }
+        if (tag == SF_T_LT) {
+            depth += 1;
+        } else if (tag == SF_T_GT) {
+            depth -= 1;
+            if (depth == 0) {
+                return type_args_close_follows(f, j + 1);
+            }
+        } else if (tag == SF_T_GTGT) {
+            depth -= 2;
+            if (depth == 0) {
+                return type_args_close_follows(f, j + 1);
+            }
+            if (depth < 0) {
+                return false;
+            }
+        } else if (tag == SF_T_IDENT or tag == SF_T_SELF_TYPE or tag == SF_T_SELF or tag ==
+            SF_T_MUT or tag == SF_T_CONST or tag == SF_T_DYN or tag == SF_T_FN or tag == SF_T_COMMA
+            or tag == SF_T_DOT or tag == SF_T_COLON or tag == SF_T_ARROW or tag == SF_T_QUESTION or
+            tag == SF_T_BANG or tag == SF_T_AMP or tag == SF_T_STAR or tag == SF_T_INT or tag ==
+            SF_T_LBRACKET or tag == SF_T_RBRACKET or tag == SF_T_LPAREN or tag == SF_T_RPAREN) {
+            // Legal token inside a type argument list.
+        } else {
+            return false;
+        }
+        j += 1;
+    }
+    return false;
+}
+
+fn turbofish(f: *F, i: usize) -> bool {
+    if (i == 0) {
+        return false;
+    }
+    let prev = tok(f, i - 1);
+    let cur = tok(f, i);
+    if (prev.off + prev.len != cur.off) {
+        return false;
+    }
+    var depth: isize = 1;
+    var j = i + 1;
+    var limit = i + 512;
+    if (limit >(*f).n) {
+        limit = (*f).n;
+    }
+    while (j < limit) {
+        let tag = tok(f, j).tag;
+        if (tag == SF_T_NEWLINE) {
+            j += 1;
+            continue;
+        }
+        if (tag == SF_T_LT) {
+            depth += 1;
+        } else if (tag == SF_T_GT) {
+            depth -= 1;
+        } else if (tag == SF_T_GTGT) {
+            depth -= 2;
+        } else if (tag == SF_T_LTLT or tag == SF_T_LTLTEQ or tag == SF_T_GTEQ or tag ==
+            SF_T_GTGTEQ or tag == SF_T_LBRACE or tag == SF_T_RBRACE or tag == SF_T_SEMI) {
+            return false;
+        }
+        if (depth <= 0) {
+            if (depth != 0) {
+                return false;
+            }
+            let k = next_sig(f, j + 1, false);
+            if (k == SF_T_NONE) {
+                return false;
+            }
+            let next = tok(f, k).tag;
+            return next == SF_T_LPAREN or next == SF_T_LBRACE;
+        }
+        j += 1;
+    }
+    return false;
+}
+
+fn angle_generic(f: *F, i: usize) -> bool {
+    return turbofish(f, i) or is_type_args_open(f, i);
+}
+
+fn emit_token(f: *mut F, i: usize, unary: bool) -> FmtError!void {
+    let tag = tok(f, i).tag;
+    var direct_struct_field = false;
+    if ((*f).frame_len > 0) {
+        let frame = *((*f).frames + (*f).frame_len - 1);
+        direct_struct_field = frame.kind == K_STRUCT_INIT and directly_inside(f, frame);
+    }
+    if ((*f).line_len != 0 and (*f).inline_depth == 0 and not direct_struct_field and (*f).
+        paren_depth + (*f).bracket_depth + (*f).angle_depth > 0 and not is_closer(tag) and not
+        no_wrap_before(tag) and not no_break_type_adjacency(f, tag)) {
+        let sep = needs_space(f, tag);
+        var projected = continuation_level(f) * 4 + (*f).line_width + width_of(fmt_tok_text(f, i));
+        if (sep) {
+            projected += 1;
+        }
+        if (projected > MAX_WIDTH) {
+            try end_line(f);
+        }
+    }
+    note_token(f, tag);
+    if ((*f).line_len == 0) {
+        try ensure_line_start(f);
+        (*f).line_first = tag;
+    } else {
+        var need = needs_space(f, tag);
+        if ((*f).pending_inline_pad) {
+            (*f).pending_inline_pad = false;
+            need = true;
+        }
+        if (need) {
+            try line_byte(f, 32);
+            (*f).line_width += 1;
+        }
+    }
+    try line_text(f, fmt_tok_text(f, i));
+    (*f).line_width += width_of(fmt_tok_text(f, i));
+    set_prev(f, tag, unary);
+    return;
+}
+
+fn push_pending(f: *mut F, kind: usize, is_stmt: bool) -> FmtError!void {
+    if ((*f).pending_len >= MAX_DEPTH) {
+        return error.nesting_too_deep;
+    }
+    * ((*f).pending + (*f).pending_len) = Pending { kind: kind, is_stmt: is_stmt };
+    (*f).pending_len += 1;
+    return;
+}
+
+fn emit_expr(f: *mut F, i: usize) -> FmtError!void {
+    let tag = tok(f, i).tag;
+    let stmt_start = (*f).at_stmt_start;
+    if (tag == SF_T_COLON) {
+        try emit_token(f, i, false);
+        if (top_kind(f) == K_DECL and (*f).frame_len > 0) {
+            if ((*((*f).frames + (*f).frame_len - 1)).error_set) {
+                (*f).in_member_type = true;
+            }
+        }
+        return;
+    }
+    if (tag == SF_T_LPAREN) {
+        try emit_token(f, i, false);
+        (*f).paren_depth += 1;
+        return;
+    }
+    if (tag == SF_T_RPAREN) {
+        try emit_token(f, i, false);
+        if ((*f).paren_depth > 0) {
+            (*f).paren_depth -= 1;
+        }
+        return;
+    }
+    if (tag == SF_T_LBRACKET) {
+        try emit_token(f, i, false);
+        (*f).bracket_depth += 1;
+        return;
+    }
+    if (tag == SF_T_RBRACKET) {
+        try emit_token(f, i, false);
+        if ((*f).bracket_depth > 0) {
+            (*f).bracket_depth -= 1;
+        }
+        if ((*f).line_first == SF_T_HASH and (*f).bracket_depth == 0) {
+            try end_line(f);
+        }
+        return;
+    }
+    if (tag == SF_T_LT) {
+        let generic = (*f).angle_depth > 0 or angle_generic(f, i) or (*f).in_member_type;
+        if (generic) {
+            (*f).angle_depth += 1;
+        }
+        try emit_token(f, i, false);
+        return;
+    }
+    if (tag == SF_T_GT) {
+        let generic = (*f).angle_depth > 0;
+        try emit_token(f, i, false);
+        if (generic and (*f).angle_depth > 0) {
+            (*f).angle_depth -= 1;
+        }
+        return;
+    }
+    if (tag == SF_T_GTGT) {
+        try emit_token(f, i, false);
+        if ((*f).angle_depth >= 2) {
+            (*f).angle_depth -= 2;
+        } else {
+            (*f).angle_depth = 0;
+        }
+        return;
+    }
+    if (tag == SF_T_PIPE) {
+        try emit_token(f, i, false);
+        if ((*f).capture_open) {
+            (*f).capture_open = false;
+        } else if ((*f).prev_prev == SF_T_RPAREN or (*f).prev_prev == SF_T_CATCH) {
+            (*f).capture_open = true;
+        }
+        return;
+    }
+    if (tag == SF_T_MINUS or tag == SF_T_PLUS or tag == SF_T_AMP or tag == SF_T_STAR or tag ==
+        SF_T_TILDE) {
+        let unary = (*f).prev == SF_T_NONE or not can_end_expr((*f).prev);
+        try emit_token(f, i, unary);
+        return;
+    }
+    if (tag == SF_T_QUESTION or tag == SF_T_BANG) {
+        try emit_token(f, i, true);
+        (*f).prev_unary_soft = true;
+        return;
+    }
+    if (tag == SF_T_IF) {
+        var st = stmt_start;
+        if ((*f).prev == SF_T_ELSE) {
+            st = (*f).pending_else_stmt;
+        }
+        try push_pending(f, C_IF, st);
+    } else if (tag == SF_T_WHILE) {
+        try push_pending(f, C_WHILE, stmt_start);
+    } else if (tag == SF_T_FOR) {
+        try push_pending(f, C_FOR, stmt_start);
+    } else if (tag == SF_T_MATCH) {
+        try push_pending(f, C_MATCH, stmt_start);
+    } else if (tag == SF_T_UNSAFE) {
+        try push_pending(f, C_UNSAFE, stmt_start);
+    } else if (tag == SF_T_TRY) {
+        try push_pending(f, C_TRY, stmt_start);
+    } else if (tag == SF_T_ELSE) {
+        let ni = next_sig(f, i + 1, true);
+        let is_arm = ni != SF_T_NONE and tok(f, ni).tag == SF_T_FATARROW;
+        if (not is_arm) {
+            try push_pending(f, C_ELSE, (*f).pending_else_stmt);
+        }
+    } else if (tag == SF_T_CATCH) {
+        try push_pending(f, C_CATCH, (*f).pending_catch_stmt);
+    } else if (tag == SF_T_DEFER) {
+        let ni = next_sig(f, i + 1, true);
+        if (ni != SF_T_NONE and tok(f, ni).tag == SF_T_LBRACE) {
+            try push_pending(f, C_DEFER, true);
+        }
+    } else if (tag == SF_T_FN) {
+        if (stmt_start) {
+            try push_pending(f, C_FN, true);
+        }
+    } else if (tag == SF_T_STRUCT or tag == SF_T_CLASS or tag == SF_T_ENUM or tag ==
+        SF_T_INTERFACE or tag == SF_T_IMPL) {
+        if (stmt_start) {
+            try push_pending(f, C_DECL, true);
+        }
+    } else if (tag == SF_T_SHARED) {
+        if (stmt_start) {
+            let ni = next_sig(f, i + 1, true);
+            if (ni != SF_T_NONE and (tok(f, ni).tag == SF_T_CLASS or tok(f, ni).tag ==
+                SF_T_STRUCT)) {
+                try push_pending(f, C_DECL, true);
+            }
+        }
+    } else if (tag == SF_T_IDENT and stmt_start and text.eql(fmt_tok_text(f, i), "error")) {
+        let name_i = next_sig(f, i + 1, true);
+        if (name_i != SF_T_NONE and tok(f, name_i).tag == SF_T_IDENT) {
+            let brace_i = next_sig(f, name_i + 1, true);
+            if (brace_i != SF_T_NONE and tok(f, brace_i).tag == SF_T_LBRACE) {
+                try push_pending(f, C_DECL, true);
+            }
+        }
+    }
+    try emit_token(f, i, false);
+    return;
+}
+
+fn has_trailing_comment(f: *mut F, from: usize) -> bool {
+    if (from >= (*f).n) {
+        return false;
+    }
+    let tag = tok(f, from).tag;
+    if (tag == SF_T_LINE_COMMENT or tag == SF_T_DOC_COMMENT) {
+        return true;
+    }
+    if (tag == SF_T_BLOCK_COMMENT) {
+        return text.count_byte(fmt_tok_text(f, from), 10) == 0;
+    }
+    return false;
+}
+
+fn handle_newline(f: *mut F, i: usize) -> FmtError!void {
+    if ((*f).line_len == 0) {
+        (*f).pending_newlines += 1;
+        return;
+    }
+    if ((*f).frame_len > 0) {
+        let frame = *((*f).frames + (*f).frame_len - 1);
+        if (frame.kind == K_STRUCT_INIT and directly_inside(f, frame)) {
+            if ((*f).prev != SF_T_LBRACE and (*f).prev != SF_T_COMMA) {
+                let ni = next_sig(f, i + 1, true);
+                if (ni != SF_T_NONE and tok(f, ni).tag == SF_T_IDENT) {
+                    let ci = next_sig(f, ni + 1, true);
+                    if (ci != SF_T_NONE and tok(f, ci).tag == SF_T_COLON) {
+                        try append_punct(f, 44);
+                    }
+                }
+            }
+            try end_line(f);
+            (*f).pending_newlines = 1;
+            return;
+        }
+    }
+    if ((*f).paren_depth + (*f).bracket_depth + (*f).angle_depth > 0) {
+        return;
+    }
+    let top = top_kind(f);
+    if (top == K_DECL and (*f).in_member_type and (*f).prev == SF_T_COLON) {
+        return;
+    }
+    if (top == K_DECL or top == K_MATCH) {
+        try end_line(f);
+        (*f).pending_newlines = 1;
+        if (top == K_DECL) {
+            finish_statement(f);
+        } else {
+            reset_match_arm(f);
+        }
+        return;
+    }
+    return;
+}
+
+fn handle_line_comment(f: *mut F, i: usize) -> FmtError!void {
+    if ((*f).line_len != 0) {
+        try line_byte(f, 32);
+        (*f).line_width += 1;
+        try line_text(f, fmt_tok_text(f, i));
+    } else {
+        try ensure_line_start(f);
+        (*f).line_first = tok(f, i).tag;
+        try line_text(f, fmt_tok_text(f, i));
+    }
+    try end_line(f);
+    if ((*f).pend_finish_after_comment) {
+        (*f).pend_finish_after_comment = false;
+        finish_statement(f);
+    }
+    let top = top_kind(f);
+    if (top == K_DECL) {
+        finish_statement(f);
+    } else if (top == K_MATCH) {
+        reset_match_arm(f);
+    }
+    return;
+}
+
+fn handle_block_comment(f: *mut F, i: usize) -> FmtError!void {
+    let s = fmt_tok_text(f, i);
+    let multiline = text.count_byte(s, 10) > 0;
+    if (not multiline and (*f).line_len != 0) {
+        try line_byte(f, 32);
+        (*f).line_width += 1;
+        try line_text(f, s);
+        if ((*f).pend_finish_after_comment) {
+            (*f).pend_finish_after_comment = false;
+            try end_line(f);
+            finish_statement(f);
+        }
+        return;
+    }
+    if ((*f).line_len != 0) {
+        try end_line(f);
+    }
+    try ensure_line_start(f);
+    try out_text(f, s);
+    try out_byte(f, 10);
+    (*f).at_start = false;
+    (*f).pending_newlines = 0;
+    (*f).last_line_opens_block = false;
+    (*f).line_first = SF_T_NONE;
+    if ((*f).pend_finish_after_comment) {
+        (*f).pend_finish_after_comment = false;
+        finish_statement(f);
+    }
+    return;
+}
+
+fn handle_semicolon(f: *mut F, i: usize) -> FmtError!usize {
+    if ((*f).paren_depth + (*f).bracket_depth + (*f).angle_depth > 0) {
+        try emit_token(f, i, false);
+        return i + 1;
+    }
+    if ((*f).line_len == 0) {
+        return i + 1;
+    }
+    if (top_kind(f) == K_DECL) {
+        let first = (*f).line_first;
+        let keep = first == SF_T_FN or first == SF_T_EXTERN or first == SF_T_PUB;
+        if (keep) {
+            try append_punct(f, 59);
+        }
+        if (keep and has_trailing_comment(f, i + 1)) {
+            (*f).pend_finish_after_comment = true;
+            return i + 1;
+        }
+        try end_line(f);
+        finish_statement(f);
+        return i + 1;
+    }
+    try append_punct(f, 59);
+    if (has_trailing_comment(f, i + 1)) {
+        (*f).pend_finish_after_comment = true;
+        return i + 1;
+    }
+    try end_line(f);
+    finish_statement(f);
+    return i + 1;
+}
+
+fn handle_comma(f: *mut F, i: usize) -> FmtError!void {
+    if ((*f).frame_len > 0) {
+        let frame = *((*f).frames + (*f).frame_len - 1);
+        if ((frame.kind == K_STRUCT_INIT or frame.kind == K_ARRAY) and directly_inside(f, frame)) {
+            let trailing = has_trailing_comment(f, i + 1);
+            try append_punct(f, 44);
+            if (not trailing) {
+                try end_line(f);
+            }
+            return;
+        }
+    }
+    let simple = (*f).paren_depth + (*f).bracket_depth + (*f).angle_depth == 0;
+    if (simple) {
+        let top = top_kind(f);
+        let trailing = has_trailing_comment(f, i + 1);
+        if (top == K_DECL) {
+            if ((*f).line_len != 0 and not trailing) {
+                try end_line(f);
+                finish_statement(f);
+            }
+            return;
+        }
+        if (top == K_MATCH) {
+            if ((*f).line_len != 0) {
+                try append_punct(f, 44);
+                if (not trailing) {
+                    try end_line(f);
+                    reset_match_arm(f);
+                }
+            } else {
+                try append_punct(f, 44);
+            }
+            return;
+        }
+    }
+    try emit_token(f, i, false);
+    return;
+}
+
+fn is_typed_array_brace(f: *F, open_i: usize) -> bool {
+    if (open_i == 0) {
+        return false;
+    }
+    var j = open_i - 1;
+    while (j > 0 and is_comment(tok(f, j).tag)) {
+        j -= 1;
+    }
+    let tag = tok(f, j).tag;
+    if (not (tag == SF_T_IDENT or tag == SF_T_SELF_TYPE or tag == SF_T_GT)) {
+        return false;
+    }
+    if (j == 0) {
+        return false;
+    }
+    j -= 1;
+    while (j > 0 and is_comment(tok(f, j).tag)) {
+        j -= 1;
+    }
+    if (tok(f, j).tag != SF_T_RBRACKET or j == 0) {
+        return false;
+    }
+    j -= 1;
+    while (j > 0 and is_comment(tok(f, j).tag)) {
+        j -= 1;
+    }
+    let before = tok(f, j).tag;
+    return before == SF_T_INT or before == SF_T_IDENT;
+}
+
+fn starts_field_list(f: *F, open_i: usize) -> bool {
+    var j = open_i + 1;
+    while (j < (*f).n and (tok(f, j).tag == SF_T_NEWLINE or is_comment(tok(f, j).tag))) {
+        j += 1;
+    }
+    if (j >= (*f).n) {
+        return false;
+    }
+    if (tok(f, j).tag == SF_T_RBRACE) {
+        return true;
+    }
+    if (tok(f, j).tag != SF_T_IDENT and tok(f, j).tag != SF_T_SELF) {
+        return false;
+    }
+    j += 1;
+    while (j < (*f).n and (tok(f, j).tag == SF_T_NEWLINE or is_comment(tok(f, j).tag))) {
+        j += 1;
+    }
+    return j < (*f).n and tok(f, j).tag == SF_T_COLON;
+}
+
+fn is_struct_init_brace(f: *F, open_i: usize) -> bool {
+    let prev = (*f).prev;
+    if (prev != SF_T_IDENT and prev != SF_T_GT and prev != SF_T_GTGT and prev != SF_T_SELF_TYPE) {
+        return false;
+    }
+    let pp = (*f).prev_prev;
+    if (pp == SF_T_IF or pp == SF_T_WHILE or pp == SF_T_FOR or pp == SF_T_MATCH or pp ==
+        SF_T_ELSE or pp == SF_T_STRUCT or pp == SF_T_CLASS or pp == SF_T_ENUM or pp ==
+        SF_T_INTERFACE or pp == SF_T_IMPL or pp == SF_T_FN or pp == SF_T_UNSAFE or pp == SF_T_TRY or
+        pp == SF_T_CATCH or pp == SF_T_DEFER or pp == SF_T_COMPTIME or pp == SF_T_IN or pp ==
+        SF_T_MODULE or pp == SF_T_IMPORT) {
+        return false;
+    }
+    return starts_field_list(f, open_i);
+}
+
+fn scan_inline_fit(f: *mut F, open_i: usize, is_struct: bool) -> usize {
+    var nest: isize = 0;
+    var paren: isize = 0;
+    var bracket: isize = 0;
+    var angle: isize = 0;
+    var width = continuation_level(f) * 4 + (*f).line_width;
+    var j = open_i;
+    while (j < (*f).n) {
+        let tag = tok(f, j).tag;
+        if (is_comment(tag)) {
+            return SF_T_NONE;
+        }
+        if (tag == SF_T_NEWLINE) {
+            if (is_struct and nest == 1 and paren == 0 and bracket == 0 and angle == 0) {
+                width += 2;
+            }
+            j += 1;
+            continue;
+        }
+        if (tag == SF_T_LBRACE) {
+            nest += 1;
+            width += 2;
+        } else if (tag == SF_T_RBRACE) {
+            nest -= 1;
+            width += 2;
+            if (nest == 0) {
+                if (width <= MAX_WIDTH) {
+                    return j;
+                }
+                return SF_T_NONE;
+            }
+        } else if (tag == SF_T_LPAREN) {
+            paren += 1;
+            width += 1;
+        } else if (tag == SF_T_RPAREN) {
+            paren -= 1;
+            width += 1;
+        } else if (tag == SF_T_LBRACKET) {
+            bracket += 1;
+            width += 1;
+        } else if (tag == SF_T_RBRACKET) {
+            bracket -= 1;
+            width += 1;
+        } else if (tag == SF_T_LT) {
+            angle += 1;
+            width += 1;
+        } else if (tag == SF_T_GT) {
+            angle -= 1;
+            width += 1;
+        } else if (tag == SF_T_GTGT) {
+            angle -= 2;
+            width += 2;
+        } else if (tag == SF_T_COMMA) {
+            width += 2;
+        } else {
+            width += width_of(fmt_tok_text(f, j)) + 1;
+        }
+        if (width > MAX_WIDTH + 30) {
+            return SF_T_NONE;
+        }
+        j += 1;
+    }
+    return SF_T_NONE;
+}
+
+fn take_frame(f: *mut F) -> BraceFrame {
+    var kind = K_STMT;
+    var is_stmt = (*f).at_stmt_start;
+    if ((*f).pending_len > 0) {
+        (*f).pending_len -= 1;
+        let p = *((*f).pending + (*f).pending_len);
+        is_stmt = p.is_stmt;
+        if (p.kind == C_MATCH) {
+            kind = K_MATCH;
+        } else if (p.kind == C_DECL) {
+            kind = K_DECL;
+        }
+    }
+    return BraceFrame {
+        kind: kind,
+        is_stmt: is_stmt,
+        error_set: false,
+        pending_floor: (*f).pending_len,
+        paren_at_open: (*f).paren_depth,
+        bracket_at_open: (*f).bracket_depth,
+        angle_at_open: (*f).angle_depth
+    };
+}
+
+fn prev_sig_back(f: *F, from: usize) -> usize {
+    var j = from;
+    while (j > 0) {
+        j -= 1;
+        let tag = tok(f, j).tag;
+        if (tag == SF_T_NEWLINE or is_comment(tag)) {
+            continue;
+        }
+        return j;
+    }
+    return SF_T_NONE;
+}
+
+fn is_error_set_brace(f: *mut F, i: usize) -> bool {
+    let set_i = prev_sig_back(f, i);
+    if (set_i == SF_T_NONE or tok(f, set_i).tag != SF_T_IDENT or set_i == 0) {
+        return false;
+    }
+    let err_i = prev_sig_back(f, set_i);
+    if (err_i == SF_T_NONE or tok(f, err_i).tag != SF_T_IDENT) {
+        return false;
+    }
+    return text.eql(fmt_tok_text(f, err_i), "error");
+}
+
+fn post_close(f: *mut F, frame: BraceFrame, next_i: usize) -> FmtError!usize {
+    var parent_match = false;
+    if ((*f).frame_len > 0) {
+        parent_match = (*((*f).frames + (*f).frame_len - 1)).kind == K_MATCH;
+    }
+    if (frame.kind == K_DECL) {
+        try end_line(f);
+        finish_statement(f);
+        return maybe_swallow_semicolon(f, next_i);
+    }
+    if (frame.kind == K_MATCH) {
+        if (frame.is_stmt) {
+            try end_line(f);
+            finish_statement(f);
+            return maybe_swallow_semicolon(f, next_i);
+        }
+        if (parent_match) {
+            if (peek_skip_newlines(f, next_i) == SF_T_COMMA) {
+                return next_i;
+            }
+            try end_line(f);
+            reset_match_arm(f);
+            return next_i;
+        }
+        if (expr_continues(f, next_i)) {
+            return next_i;
+        }
+        try end_line(f);
+        return next_i;
+    }
+    if (frame.kind == K_STRUCT_INIT or frame.kind == K_ARRAY) {
+        if (parent_match) {
+            if (peek_skip_newlines(f, next_i) == SF_T_COMMA) {
+                return next_i;
+            }
+            try end_line(f);
+            reset_match_arm(f);
+            return next_i;
+        }
+        if (expr_continues(f, next_i)) {
+            return next_i;
+        }
+        try end_line(f);
+        return next_i;
+    }
+    if (frame.is_stmt) {
+        let next = peek_skip_newlines(f, next_i);
+        if (next == SF_T_ELSE) {
+            (*f).pending_else_stmt = true;
+            (*f).pending_newlines = 0;
+            return skip_newlines(f, next_i);
+        }
+        if (next == SF_T_CATCH) {
+            (*f).pending_catch_stmt = true;
+            (*f).pending_newlines = 0;
+            return skip_newlines(f, next_i);
+        }
+        try end_line(f);
+        finish_statement(f);
+        return maybe_swallow_semicolon(f, next_i);
+    }
+    if (parent_match) {
+        if (peek_skip_newlines(f, next_i) == SF_T_COMMA) {
+            return next_i;
+        }
+        try end_line(f);
+        reset_match_arm(f);
+        return next_i;
+    }
+    if (expr_continues(f, next_i)) {
+        return next_i;
+    }
+    try end_line(f);
+    return next_i;
+}
+
+fn handle_open_brace(f: *mut F, i: usize) -> FmtError!usize {
+    var top_ctor = SF_T_NONE;
+    if ((*f).pending_len > 0) {
+        top_ctor = (*((*f).pending + (*f).pending_len - 1)).kind;
+    }
+    let body_of_decl = top_ctor == C_DECL or top_ctor == C_FN;
+    let is_array = not body_of_decl and is_typed_array_brace(f, i);
+    let is_struct_init = not body_of_decl and not is_array and is_struct_init_brace(f, i);
+    if (i + 1 < (*f).n and tok(f, i + 1).tag == SF_T_RBRACE) {
+        if (is_array) {
+            try append_text(f, "{}");
+            set_prev(f, SF_T_RBRACE, false);
+            return i + 2;
+        }
+        if (is_struct_init) {
+            (*f).brace_no_space = false;
+            try emit_token(f, i, false);
+            try line_byte(f, 125);
+            (*f).line_width += 1;
+            set_prev(f, SF_T_RBRACE, false);
+            return i + 2;
+        }
+        let empty_frame = take_frame(f);
+        (*f).brace_no_space = false;
+        try emit_token(f, i, false);
+        try line_byte(f, 125);
+        (*f).line_width += 1;
+        set_prev(f, SF_T_RBRACE, false);
+        return post_close(f, empty_frame, i + 2);
+    }
+    if (is_array) {
+        if (scan_inline_fit(f, i, false) != SF_T_NONE) {
+            try append_text(f, "{");
+            if ((*f).line_first == SF_T_NONE) {
+                (*f).line_first = SF_T_LBRACE;
+            }
+            (*f).inline_depth = 1;
+            (*f).inline_pad = 1;
+            (*f).inline_struct = 0;
+            * ((*f).inline_paren) = (*f).paren_depth;
+            * ((*f).inline_bracket) = (*f).bracket_depth;
+            * ((*f).inline_angle) = (*f).angle_depth;
+            (*f).pending_inline_pad = true;
+            set_prev(f, SF_T_LBRACE, false);
+            return i + 1;
+        }
+        (*f).brace_no_space = true;
+        try emit_token(f, i, false);
+        try end_line(f);
+        if ((*f).frame_len >= MAX_DEPTH) {
+            return error.nesting_too_deep;
+        }
+        * ((*f).frames + (*f).frame_len) = BraceFrame {
+            kind: K_ARRAY,
+            is_stmt: false,
+            error_set: false,
+            pending_floor: (*f).pending_len,
+            paren_at_open: (*f).paren_depth,
+            bracket_at_open: (*f).bracket_depth,
+            angle_at_open: (*f).angle_depth
+        };
+        (*f).frame_len += 1;
+        return i + 1;
+    }
+    if (is_struct_init) {
+        if (scan_inline_fit(f, i, true) != SF_T_NONE) {
+            (*f).brace_no_space = false;
+            try emit_token(f, i, false);
+            (*f).inline_depth = 1;
+            (*f).inline_pad = 1;
+            (*f).inline_struct = 1;
+            * ((*f).inline_paren) = (*f).paren_depth;
+            * ((*f).inline_bracket) = (*f).bracket_depth;
+            * ((*f).inline_angle) = (*f).angle_depth;
+            (*f).pending_inline_pad = true;
+            return i + 1;
+        }
+        (*f).brace_no_space = false;
+        try emit_token(f, i, false);
+        try end_line(f);
+        if ((*f).frame_len >= MAX_DEPTH) {
+            return error.nesting_too_deep;
+        }
+        * ((*f).frames + (*f).frame_len) = BraceFrame {
+            kind: K_STRUCT_INIT,
+            is_stmt: false,
+            error_set: false,
+            pending_floor: (*f).pending_len,
+            paren_at_open: (*f).paren_depth,
+            bracket_at_open: (*f).bracket_depth,
+            angle_at_open: (*f).angle_depth
+        };
+        (*f).frame_len += 1;
+        return i + 1;
+    }
+    var frame = take_frame(f);
+    if (frame.kind == K_DECL and is_error_set_brace(f, i)) {
+        frame.error_set = true;
+    }
+    (*f).brace_no_space = false;
+    try emit_token(f, i, false);
+    try end_line(f);
+    if ((*f).frame_len >= MAX_DEPTH) {
+        return error.nesting_too_deep;
+    }
+    * ((*f).frames + (*f).frame_len) = frame;
+    (*f).frame_len += 1;
+    (*f).at_stmt_start = true;
+    return i + 1;
+}
+
+fn handle_close_brace(f: *mut F, i: usize) -> FmtError!usize {
+    if ((*f).line_len != 0) {
+        try end_line(f);
+    }
+    if ((*f).frame_len == 0) {
+        return error.unsupported;
+    }
+    (*f).frame_len -= 1;
+    let frame = *((*f).frames + (*f).frame_len);
+    try force_line_start(f);
+    try line_byte(f, 125);
+    (*f).line_width = 1;
+    (*f).line_first = SF_T_RBRACE;
+    set_prev(f, SF_T_RBRACE, false);
+    return post_close(f, frame, i + 1);
+}
+
+fn step_inline(f: *mut F, i: usize) -> FmtError!usize {
+    let tag = tok(f, i).tag;
+    if (tag == SF_T_NEWLINE) {
+        if ((*f).inline_depth > 0) {
+            let d = (*f).inline_depth - 1;
+            let bit = (1 as u64) << d;
+            if (((*f).inline_struct & bit) != 0 and (*f).paren_depth == *((*f).inline_paren + d)
+                and (*f).bracket_depth == *((*f).inline_bracket + d) and (*f).angle_depth == *((*f).
+                inline_angle + d)) {
+                if ((*f).prev != SF_T_LBRACE and (*f).prev != SF_T_COMMA) {
+                    let ni = next_sig(f, i + 1, true);
+                    if (ni != SF_T_NONE and tok(f, ni).tag == SF_T_IDENT) {
+                        let ci = next_sig(f, ni + 1, true);
+                        if (ci != SF_T_NONE and tok(f, ci).tag == SF_T_COLON) {
+                            try append_punct(f, 44);
+                            set_prev(f, SF_T_COMMA, false);
+                        }
+                    }
+                }
+            }
+        }
+        return i + 1;
+    }
+    if (is_comment(tag)) {
+        // scan_inline_fit rejects comments, so reaching here is defensive only.
+        return error.unsupported;
+    }
+    if (tag == SF_T_LBRACE) {
+        let nested_array = is_typed_array_brace(f, i);
+        (*f).brace_no_space = nested_array;
+        try emit_token(f, i, false);
+        (*f).brace_no_space = false;
+        if ((*f).inline_depth >= MAX_INLINE) {
+            return error.nesting_too_deep;
+        }
+        (*f).inline_depth += 1;
+        let d = (*f).inline_depth - 1;
+        let bit = (1 as u64) << d;
+        (*f).inline_pad = (*f).inline_pad | bit;
+        if (nested_array) {
+            if (((*f).inline_struct & bit) != 0) {
+                (*f).inline_struct -= bit;
+            }
+        } else {
+            (*f).inline_struct = (*f).inline_struct | bit;
+        }
+        * ((*f).inline_paren + d) = (*f).paren_depth;
+        * ((*f).inline_bracket + d) = (*f).bracket_depth;
+        * ((*f).inline_angle + d) = (*f).angle_depth;
+        (*f).pending_inline_pad = true;
+        return i + 1;
+    }
+    if (tag == SF_T_RBRACE) {
+        if ((*f).inline_depth == 0) {
+            return error.unsupported;
+        }
+        let d = (*f).inline_depth - 1;
+        let bit = (1 as u64) << d;
+        let pad = ((*f).inline_pad & bit) != 0;
+        (*f).inline_depth -= 1;
+        if (pad and (*f).prev != SF_T_LBRACE) {
+            try line_byte(f, 32);
+            (*f).line_width += 1;
+        }
+        try line_byte(f, 125);
+        (*f).line_width += 1;
+        set_prev(f, SF_T_RBRACE, false);
+        (*f).pending_inline_pad = false;
+        return i + 1;
+    }
+    if (tag == SF_T_COMMA) {
+        try emit_token(f, i, false);
+        return i + 1;
+    }
+    if (tag == SF_T_SEMI) {
+        return i + 1;
+    }
+    try emit_expr(f, i);
+    return i + 1;
+}
+
+fn run_fmt(f: *mut F) -> FmtError!void {
+    var i: usize = 0;
+    while (i < (*f).n) {
+        let tag = tok(f, i).tag;
+        if ((*f).inline_depth > 0) {
+            i = try step_inline(f, i);
+            continue;
+        }
+        if (tag == SF_T_NEWLINE) {
+            try handle_newline(f, i);
+            i += 1;
+        } else if (tag == SF_T_LINE_COMMENT or tag == SF_T_DOC_COMMENT) {
+            try handle_line_comment(f, i);
+            i += 1;
+        } else if (tag == SF_T_BLOCK_COMMENT) {
+            try handle_block_comment(f, i);
+            i += 1;
+        } else if (tag == SF_T_SEMI) {
+            i = try handle_semicolon(f, i);
+        } else if (tag == SF_T_COMMA) {
+            try handle_comma(f, i);
+            i += 1;
+        } else if (tag == SF_T_LBRACE) {
+            i = try handle_open_brace(f, i);
+        } else if (tag == SF_T_RBRACE) {
+            i = try handle_close_brace(f, i);
+        } else {
+            try emit_expr(f, i);
+            i += 1;
+        }
+    }
+    if ((*f).frame_len != 0 or (*f).inline_depth != 0 or (*f).pending_len != 0 or (*f).
+        paren_depth != 0 or (*f).bracket_depth != 0 or (*f).angle_depth != 0) {
+        return error.unsupported;
+    }
+    try end_line(f);
+    return;
+}
+
+/// 格式化 `src`，把结果写入调用方缓冲并返回字节数。
+/// 尚未支持的形态返回 `error.unsupported`；调用方不得使用此时缓冲里的前缀。
+pub fn format_source(src: str, out: *mut u8, out_cap: usize) -> FmtError!usize {
+    let alloc_size = @len(src) + 1;
+    var toks_raw = @alloc(alloc_size * 32) catch |e| {
+        return error.out_of_memory;
+    };
+    var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    if (errs != 0) {
+        return error.lexical;
+    }
+    var line_raw = @alloc(@len(src) + 1024) catch |e| {
+        return error.out_of_memory;
+    };
+    var frames_raw = @alloc(MAX_DEPTH * 64) catch |e| {
+        return error.out_of_memory;
+    };
+    var pending_raw = @alloc(MAX_DEPTH * 16) catch |e| {
+        return error.out_of_memory;
+    };
+    var inline_raw = @alloc(MAX_INLINE * 24) catch |e| {
+        return error.out_of_memory;
+    };
+    var f = F {
+        src: src,
+        toks: toks,
+        n: n,
+        out: out,
+        out_cap: out_cap,
+        out_len: 0,
+        line: line_raw as *mut u8,
+        line_cap: @len(src) + 1024,
+        line_len: 0,
+        line_width: 0,
+        line_first: SF_T_NONE,
+        frames: frames_raw as *mut BraceFrame,
+        frame_len: 0,
+        pending: pending_raw as *mut Pending,
+        pending_len: 0,
+        paren_depth: 0,
+        bracket_depth: 0,
+        angle_depth: 0,
+        inline_depth: 0,
+        inline_pad: 0,
+        inline_struct: 0,
+        inline_paren: inline_raw as *mut usize,
+        inline_bracket: (inline_raw as *mut usize) + MAX_INLINE,
+        inline_angle: (inline_raw as *mut usize) + MAX_INLINE * 2,
+        pending_inline_pad: false,
+        pending_newlines: 0,
+        at_start: true,
+        last_line_opens_block: false,
+        prev: SF_T_NONE,
+        prev_prev: SF_T_NONE,
+        prev_unary: false,
+        prev_unary_soft: false,
+        capture_open: false,
+        brace_no_space: false,
+        at_stmt_start: true,
+        pending_else_stmt: false,
+        pending_catch_stmt: false,
+        pend_finish_after_comment: false,
+        in_member_type: false
+    };
+    try run_fmt(&mut f);
+    return f.out_len;
+}
+
+/// 把调用方缓冲中的格式化结果包装为 `str` 视图。
+pub fn result_str(out: *mut u8, len: usize) -> str {
+    return obs_rt.zrt_str_make(out, len);
+}

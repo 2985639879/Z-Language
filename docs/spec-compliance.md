@@ -16650,3 +16650,38 @@ x25519_dh:          5 行一致 ✓（未弄坏）
 ### 四、下一步切片建议
 
 先做 **M4（Z 版统一 CLI）** —— 小、独立、立刻可验证 ✓；再做 **M2（fmt）** —— 大但有 oracle ✓
+
+## 附 688：M3-314（2026-12-10）— **Z 版 `z fmt` 第一片**：Z 语料幂等幂等 **66/66**
+
+### 一、能力
+
+- **`std/selffmt.z`**（1666 行）：基于 `std.selflex` token 流的 Z 格式化器 —— 普通/声明/match 块、注释、泛型与 unary/binary 间距、100 列换行、内联及多行 struct/array literal；不平衡/词法错误/超预算时**具名失败、不输出** ✓
+- **`selfhost/fmt.z`**（57 行）：独立 `zfmt` CLI —— stdout 输出；`--write` 成功才写回；失败不写 ✓
+- **`tools/fmt_parity.sh`**（46 行）：真实测量参考已格式化语料的逐字节幂等率 ✓
+
+```sh
+./z build selfhost/fmt.z -o /tmp/fmt/zfmt
+/tmp/fmt/zfmt examples/hello.z          # stdout，不改输入
+/tmp/fmt/zfmt --write /tmp/copy.z       # 成功后写回；失败不写
+sh tools/fmt_parity.sh                  # 幂等率测量
+```
+
+### 二、实测（我独立复核）
+
+| 项 | 结果 |
+|---|---|
+| **幂等对齐** | **`identical 66 / differs 0`**（参考已格式化语料 66/66）✅（我独立跑 `tools/fmt_parity.sh`）|
+| 非规范组合输入 | 参考 `z fmt` 与 `zfmt` 输出 `cmp_rc=0`；`--write` 后也与参考一致 ✅ |
+| 不平衡 `{` | rc=1、stdout 0 字节、`error[E0903]`；`--write` 失败时原文件不变 ✅ |
+| **自举三阶段定点** | 我独立跑：**FIXPOINT OK**（s2 = s3 = 2341604 字节）✅ |
+| **完整门禁** | 我独立跑：**384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| `z check` / `fmt_check` / `fib` | ok / **OK (421 files)** / **PASS (22 条)** ✅ |
+| 自举验证 / docs | 子 agent 在同一源码：126/0/1、PASS ✅ |
+
+### 三、边界（**没有切换默认 `z fmt`**）
+
+本轮只交付**独立 `zfmt`**，**未改动** `z fmt` 的默认行为、未碰 `compiler/src/*` ✓
+**下一片建议**：
+- `z fmt --formatter=self` **显式分派**（参照 lexer/parser 的 **oracle-only** 模式：旁路双跑、逐字节比对、差异即响亮失败 ✓）
+- 幂等率扩到 `std/algorithms`、`tests/negative`、非规范与 **双 pass 差分**
+- 把当前统一 `E0903` 细分为 lexical / depth / output-budget 诊断 ✓
