@@ -1,0 +1,1560 @@
+#![unsafe]
+
+//! Z 版 `z lint`：对齐 reference 的 source/token lint 与 AST lint 的可观测输出。
+//! L0004--L0009/L0011 镜像 compiler/src/lint_rules.zig；L0001--L0003 对应 pipeline.zig。
+//! 具名限制：本模块不是 parser/checker；无效源码的 E 诊断不重印，且无法像 reference
+//! 一样在 type check 失败后跳过 L0001--L0003。tools/lint_parity.sh 对这些文件响亮记差异。
+
+import std.fs;
+import std.io;
+import std.obs_rt;
+import std.process;
+import std.selflex;
+import std.text;
+
+const SL_NONE: usize = 1000000000;
+const SL_TOK_BYTES: usize = 40;
+const SL_T_FN: usize = 9;
+const SL_T_STRUCT: usize = 12;
+const SL_T_LET: usize = 17;
+const SL_T_VAR: usize = 18;
+const SL_T_IF: usize = 22;
+const SL_T_WHILE: usize = 24;
+const SL_T_FOR: usize = 25;
+const SL_T_MATCH: usize = 27;
+const SL_T_RETURN: usize = 28;
+const SL_T_DEFER: usize = 31;
+const SL_T_TRY: usize = 32;
+const SL_T_CATCH: usize = 33;
+const SL_T_COMPTIME: usize = 41;
+const SL_T_UNSAFE: usize = 42;
+const SL_T_SCOPE: usize = 45;
+const SL_T_NEWLINE: usize = 50;
+const SL_T_LINE_COMMENT: usize = 51;
+const SL_T_DOC_COMMENT: usize = 52;
+const SL_T_BLOCK_COMMENT: usize = 53;
+const SL_T_IMPORT: usize = 6;
+const SL_T_IDENT: usize = 4;
+const SL_T_LBRACE: usize = 56;
+const SL_T_RBRACE: usize = 57;
+const SL_T_SEMI: usize = 62;
+const SL_T_DOT: usize = 63;
+const SL_T_BANG: usize = 67;
+const SL_T_ARROW: usize = 88;
+
+fn sl_at(s: str, p: usize) -> u8 {
+    if (p >= @len(s)) {
+        return 0;
+    }
+    return s[p];
+}
+
+fn sl_is_alpha(c: u8) -> bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+}
+
+fn sl_is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn sl_is_ident(c: u8) -> bool {
+    return sl_is_alpha(c) or sl_is_digit(c) or c == 95;
+}
+
+fn sl_range_eq(s: str, a: usize, b: usize, w: str) -> bool {
+    if (b - a != @len(w)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(w)) {
+        if (sl_at(s, a + i) != w[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sl_slice(s: str, a: usize, b: usize) -> str {
+    var local = s;
+    return selflex.substr_ptr((&mut local[0]) as *mut u8, a, b);
+}
+
+fn sl_index_of(s: str, from: usize, end: usize, needle: str) -> usize {
+    if (@len(needle) == 0) {
+        return from;
+    }
+    var i = from;
+    while (i + @len(needle) <= end) {
+        if (sl_range_eq(s, i, i + @len(needle), needle)) {
+            return i;
+        }
+        i += 1;
+    }
+    return SL_NONE;
+}
+
+fn sl_append_byte(buf: *mut u8, n: *mut usize, c: u8) -> void {
+    *(buf + (*n)) = c;
+    (*n) += 1;
+}
+
+fn sl_append_str(buf: *mut u8, n: *mut usize, s: str) -> void {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        sl_append_byte(buf, n, s[i]);
+        i += 1;
+    }
+}
+
+fn sl_append_usize(buf: *mut u8, n: *mut usize, v0: usize) -> void {
+    var rev: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var v = v0;
+    var k: usize = 0;
+    if (v == 0) {
+        rev[0] = 48;
+        k = 1;
+    }
+    while (v > 0) {
+        rev[k] = 48 + ((v % 10) as u8);
+        k += 1;
+        v = v / 10;
+    }
+    while (k > 0) {
+        k -= 1;
+        sl_append_byte(buf, n, rev[k]);
+    }
+}
+
+fn sl_result(buf: *mut u8, n: usize) -> str {
+    return obs_rt.zrt_str_make(buf, n);
+}
+
+fn sl_line_bounds(src: str, line: usize) -> usize {
+    if (line <= 1) {
+        return 0;
+    }
+    var cur: usize = 1;
+    var i: usize = 0;
+    while (i < @len(src)) {
+        if (sl_at(src, i) == 10) {
+            cur += 1;
+            if (cur == line) {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    return @len(src);
+}
+
+fn sl_strip_comment(src: str, a: usize, b: usize) -> usize {
+    var quote: u8 = 0;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(src, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if (c == 47 and i + 1 < b and sl_at(src, i + 1) == 47) {
+            return i;
+        }
+        i += 1;
+    }
+    return b;
+}
+
+fn sl_warning(path: str, src: str, code: str, line: usize, col: usize, span_len: usize, msg1:
+    str, name: str, msg2: str) -> void {
+    let a = sl_line_bounds(src, line);
+    var b = a;
+    while (b < @len(src) and sl_at(src, b) != 10) {
+        b += 1;
+    }
+    if (b > a and sl_at(src, b - 1) == 13) {
+        b -= 1;
+    }
+    var raw = @alloc(@len(path) + (b - a) + @len(msg1) + @len(name) + @len(msg2) + 512) catch |e| {
+        return;
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var n: usize = 0;
+    sl_append_str(buf, &mut n, path);
+    sl_append_str(buf, &mut n, ":");
+    sl_append_usize(buf, &mut n, line);
+    sl_append_str(buf, &mut n, ":");
+    sl_append_usize(buf, &mut n, col);
+    sl_append_str(buf, &mut n, ": warning[");
+    sl_append_str(buf, &mut n, code);
+    sl_append_str(buf, &mut n, "]: ");
+    sl_append_str(buf, &mut n, msg1);
+    sl_append_str(buf, &mut n, name);
+    sl_append_str(buf, &mut n, msg2);
+    io.eprintln(sl_result(buf, n));
+    if (b > a) {
+        n = 0;
+        sl_append_str(buf, &mut n, "  ");
+        sl_append_usize(buf, &mut n, line);
+        sl_append_str(buf, &mut n, " | ");
+        sl_append_str(buf, &mut n, sl_slice(src, a, b));
+        io.eprintln(sl_result(buf, n));
+        n = 0;
+        sl_append_str(buf, &mut n, "    | ");
+        var k: usize = 1;
+        while (k < col) {
+            sl_append_byte(buf, &mut n, 32);
+            k += 1;
+        }
+        var avail = b - a + 1;
+        if (avail >= col) {
+            avail = avail - col;
+        } else {
+            avail = 1;
+        }
+        if (avail == 0) {
+            avail = 1;
+        }
+        var hi = span_len;
+        if (hi == 0) {
+            hi = 1;
+        }
+        if (hi > avail) {
+            hi = avail;
+        }
+        k = 0;
+        while (k < hi) {
+            sl_append_byte(buf, &mut n, 94);
+            k += 1;
+        }
+        io.eprintln(sl_result(buf, n));
+    }
+}
+
+fn sl_summary(nwarn: usize) -> void {
+    var raw = @alloc(128) catch |e| {
+        return;
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var n: usize = 0;
+    sl_append_str(buf, &mut n, "0 error(s), ");
+    sl_append_usize(buf, &mut n, nwarn);
+    sl_append_str(buf, &mut n, " warning(s)");
+    io.eprintln(sl_result(buf, n));
+}
+
+fn sl_final_summary(nwarn: usize, partial: bool) -> void {
+    var raw = @alloc(256) catch |e| {
+        return;
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var n: usize = 0;
+    sl_append_str(buf, &mut n, "lint: ");
+    sl_append_usize(buf, &mut n, nwarn);
+    sl_append_str(buf, &mut n, " warning(s)");
+    if (partial) {
+        sl_append_str(buf, &mut n, " (source rules only; type check failed — run `z check`)");
+    }
+    io.println(sl_result(buf, n));
+}
+
+fn sl_is_trivia(tag: usize) -> bool {
+    return tag == SL_T_NEWLINE or tag == SL_T_LINE_COMMENT or tag == SL_T_DOC_COMMENT or tag == SL_T_BLOCK_COMMENT;
+}
+
+fn sl_next_code(toks: *mut selflex.Tok, n: usize, from: usize) -> usize {
+    var i = from;
+    while (i < n and sl_is_trivia((*(toks + i)).tag)) {
+        i += 1;
+    }
+    return i;
+}
+
+fn sl_matching_brace(toks: *mut selflex.Tok, n: usize, open: usize) -> usize {
+    var depth: usize = 1;
+    var i = open + 1;
+    while (i < n) {
+        let tag = (*(toks + i)).tag;
+        if (tag == SL_T_LBRACE) {
+            depth += 1;
+        }
+        if (tag == SL_T_RBRACE) {
+            depth -= 1;
+            if (depth == 0) {
+                return i;
+            }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn sl_boundary_name(name: str) -> bool {
+    if (text.eql(name, "main")) {
+        return true;
+    }
+    if (@len(name) >= 8 and sl_range_eq(name, @len(name) - 8, @len(name), "_handler")) {
+        return true;
+    }
+    return @len(name) >= 7 and sl_range_eq(name, 0, 7, "handle_");
+}
+
+fn sl_check_functions(path: str, src: str, toks: *mut selflex.Tok, n: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(toks + i)).tag != SL_T_FN) {
+            i += 1;
+            continue;
+        }
+        let name_i = sl_next_code(toks, n, i + 1);
+        if (name_i >= n or (*(toks + name_i)).tag != SL_T_IDENT) {
+            i += 1;
+            continue;
+        }
+        let name_tok = (*(toks + name_i));
+        let name = sl_slice(src, name_tok.off, name_tok.off + name_tok.len);
+        var j = name_i + 1;
+        var arrow = false;
+        var fallible = false;
+        var open = n;
+        while (j < n) {
+            let tag = (*(toks + j)).tag;
+            if (tag == SL_T_ARROW) {
+                arrow = true;
+            }
+            if (arrow and tag == SL_T_BANG) {
+                fallible = true;
+            }
+            if (tag == SL_T_LBRACE) {
+                open = j;
+                break;
+            }
+            if (tag == SL_T_SEMI or tag == SL_T_RBRACE) {
+                break;
+            }
+            j += 1;
+        }
+        if (open >= n) {
+            i = name_i + 1;
+            continue;
+        }
+        var depth: usize = 1;
+        var tries: usize = 0;
+        var catches: usize = 0;
+        var matches: usize = 0;
+        var semis: usize = 0;
+        var error_uses: usize = 0;
+        var prev_error = false;
+        j = sl_next_code(toks, n, open + 1);
+        while (j < n) {
+            let t = (*(toks + j));
+            let tag = t.tag;
+            if (tag == SL_T_LBRACE) {
+                depth += 1;
+                prev_error = false;
+                j = sl_next_code(toks, n, j + 1);
+                continue;
+            }
+            if (tag == SL_T_RBRACE) {
+                depth -= 1;
+                prev_error = false;
+                if (depth == 0) {
+                    break;
+                }
+                j = sl_next_code(toks, n, j + 1);
+                continue;
+            }
+            if (tag == SL_T_TRY) {
+                tries += 1;
+            } else if (tag == SL_T_CATCH) {
+                catches += 1;
+            } else if (tag == SL_T_MATCH) {
+                matches += 1;
+            } else if (tag == SL_T_SEMI) {
+                semis += 1;
+            }
+            let is_err = tag == SL_T_IDENT and sl_range_eq(src, t.off, t.off + t.len, "error");
+            if (prev_error and tag == SL_T_DOT) {
+                error_uses += 1;
+            }
+            prev_error = is_err;
+            j = sl_next_code(toks, n, j + 1);
+        }
+        if (sl_boundary_name(name)) {
+            if (tries >= 3 and catches == 0 and matches == 0) {
+                sl_warning(path, src, "L0005", name_tok.line, name_tok.col, 1,
+                    "boundary function propagates multiple errors without catch/match; consider explicit error conversion",
+                    "", "");
+                count += 1;
+            }
+        } else if (fallible and tries >= 1 and semis <= 2 and catches == 0 and matches == 0 and
+            error_uses == 0) {
+            sl_warning(path, src, "L0004", name_tok.line, name_tok.col, 1,
+                "function returns !T but only forwards errors; consider handling at the boundary or making it infallible",
+                "", "");
+            count += 1;
+        }
+        i = j + 1;
+    }
+    return count;
+}
+
+fn sl_check_error_sets(path: str, src: str, toks: *mut selflex.Tok, n: usize) -> usize {
+    var raw = @alloc(256 * 48) catch |e| {
+        return 0;
+    };
+    let rec: *mut selflex.Tok = raw as *mut selflex.Tok; // five slots: off/len/line/col + used in tag
+    var count: usize = 0;
+    var overflow = false;
+    var i: usize = 0;
+    while (i < n) {
+        let t = (*(toks + i));
+        if (t.tag != SL_T_IDENT or not sl_range_eq(src, t.off, t.off + t.len, "error")) {
+            i += 1;
+            continue;
+        }
+        let set_i = sl_next_code(toks, n, i + 1);
+        if (set_i >= n or (*(toks + set_i)).tag != SL_T_IDENT) {
+            i += 1;
+            continue;
+        }
+        let brace_i = sl_next_code(toks, n, set_i + 1);
+        if (brace_i >= n or (*(toks + brace_i)).tag != SL_T_LBRACE) {
+            i = set_i;
+            continue;
+        }
+        var depth: usize = 1;
+        var paren: usize = 0;
+        var j = brace_i + 1;
+        while (j < n) {
+            let v = (*(toks + j));
+            if (v.tag == SL_T_LBRACE) {
+                depth += 1;
+                j += 1;
+                continue;
+            }
+            if (v.tag == SL_T_RBRACE) {
+                depth -= 1;
+                if (depth == 0) {
+                    break;
+                }
+                j += 1;
+                continue;
+            }
+            if (paren == 0 and v.tag == 54) {
+                paren = 1;
+                j += 1;
+                continue;
+            }
+            if (paren != 0) {
+                if (v.tag == 54) {
+                    paren += 1;
+                }
+                if (v.tag == 55) {
+                    paren -= 1;
+                }
+                j += 1;
+                continue;
+            }
+            if (depth == 1 and v.tag == SL_T_IDENT) {
+                if (count < 256) {
+                    (*(rec + count)) = selflex.Tok {
+                        tag: 0,
+                        line: v.line,
+                        col: v.col,
+                        off: v.off,
+                        len: v.len
+                    };
+                    count += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+            j += 1;
+        }
+        i = j + 1;
+    }
+    if (overflow or count == 0) {
+        return 0;
+    }
+    i = 0;
+    while (i < n) {
+        if ((*(toks + i)).tag == SL_T_DOT) {
+            let ni = sl_next_code(toks, n, i + 1);
+            if (ni < n and (*(toks + ni)).tag == SL_T_IDENT) {
+                let u = (*(toks + ni));
+                var k: usize = 0;
+                while (k < count) {
+                    let r = (*(rec + k));
+                    if (r.len == u.len and sl_range_eq(src, r.off, r.off + r.len, sl_slice(src,
+                        u.off, u.off + u.len))) {
+                        (*(rec + k)).tag = 1;
+                    }
+                    k += 1;
+                }
+                i = ni;
+            }
+        }
+        i += 1;
+    }
+    var emitted: usize = 0;
+    i = 0;
+    while (i < count) {
+        let r = (*(rec + i));
+        if (r.tag == 0) {
+            sl_warning(path, src, "L0006", r.line, r.col, 1,
+                "error set variant is declared but never constructed (error.X) or matched (.X)", "",
+                "");
+            emitted += 1;
+        }
+        i += 1;
+    }
+    return emitted;
+}
+
+fn sl_secret_name(s: str, a: usize, b: usize) -> bool {
+    var buf: [65]u8 = [65]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var n: usize = 0;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (c == 95 or c == 45) {
+            i += 1;
+            continue;
+        }
+        if (not sl_is_ident(c) or n >= 64) {
+            return false;
+        }
+        if (c >= 65 and c <= 90) {
+            buf[n] = c + 32;
+        } else {
+            buf[n] = c;
+        }
+        n += 1;
+        i += 1;
+    }
+    let compact = obs_rt.zrt_str_make((&mut buf[0]) as *mut u8, n);
+    let needles: [9]str = [9]str{
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "authkey",
+        "credential"
+    };
+    i = 0;
+    while (i < 9) {
+        if (sl_index_of(compact, 0, n, needles[i]) != SL_NONE) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sl_segment_start(s: str, a: usize, pos: usize) -> usize {
+    var seg = a;
+    var quote: u8 = 0;
+    var i = a;
+    while (i < pos) {
+        let c = sl_at(s, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+        } else if (c == 59 or c == 123 or c == 125) {
+            seg = i + 1;
+        }
+        i += 1;
+    }
+    return seg;
+}
+
+fn sl_parse_string_end(s: str, quote_pos: usize, end: usize) -> usize {
+    if (quote_pos >= end or sl_at(s, quote_pos) != 34) {
+        return SL_NONE;
+    }
+    var i = quote_pos + 1;
+    while (i < end) {
+        if (sl_at(s, i) == 92) {
+            i += 2;
+            continue;
+        }
+        if (sl_at(s, i) == 34) {
+            return i;
+        }
+        i += 1;
+    }
+    return SL_NONE;
+}
+
+fn sl_find_secret(s: str, a: usize, b: usize) -> usize {
+    var quote: u8 = 0;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        var assign = c == 61;
+        if (assign and i + 1 < b and (sl_at(s, i + 1) == 61 or sl_at(s, i + 1) == 62)) {
+            assign = false;
+        }
+        if (assign and i > a) {
+            let p = sl_at(s, i - 1);
+            if (p == 61 or p == 33 or p == 60 or p == 62 or p == 43 or p == 45 or p == 42 or p
+                == 47 or p == 37 or p == 38 or p == 124) {
+                assign = false;
+            }
+        }
+        var field = c == 58;
+        if (field and ((i > a and sl_at(s, i - 1) == 58) or (i + 1 < b and sl_at(s, i + 1) == 58))) {
+            field = false;
+        }
+        if (not assign and not field) {
+            i += 1;
+            continue;
+        }
+        var rhs = i + 1;
+        while (rhs < b and (sl_at(s, rhs) == 32 or sl_at(s, rhs) == 9 or sl_at(s, rhs) == 13)) {
+            rhs += 1;
+        }
+        let close = sl_parse_string_end(s, rhs, b);
+        if (close == SL_NONE or close - rhs - 1 < 8) {
+            i += 1;
+            continue;
+        }
+        let seg = sl_segment_start(s, a, i);
+        var k = seg;
+        while (k < i) {
+            if (not sl_is_ident(sl_at(s, k))) {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while (k < i and sl_is_ident(sl_at(s, k))) {
+                k += 1;
+            }
+            if (sl_secret_name(s, start, k)) {
+                return start;
+            }
+        }
+        i += 1;
+    }
+    return SL_NONE;
+}
+
+fn sl_literal_containing(s: str, a: usize, b: usize, needle: str) -> usize {
+    var i = a;
+    while (i < b) {
+        if (sl_at(s, i) != 34) {
+            i += 1;
+            continue;
+        }
+        let close = sl_parse_string_end(s, i, b);
+        if (close == SL_NONE) {
+            return SL_NONE;
+        }
+        if (sl_index_of(s, i + 1, close, needle) != SL_NONE) {
+            return i;
+        }
+        i = close + 1;
+    }
+    return SL_NONE;
+}
+
+fn sl_fs_call(s: str, a: usize, b: usize) -> usize {
+    let names: [10]str = [10]str{
+        "fs_read",
+        "fs_write",
+        "fs_open",
+        "fs_remove",
+        "fs_create",
+        "fs_rename",
+        "readFile",
+        "writeFile",
+        "read_file",
+        "write_file"
+    };
+    var i = a;
+    while (i < b) {
+        if (not sl_is_ident(sl_at(s, i))) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while (i < b and sl_is_ident(sl_at(s, i))) {
+            i += 1;
+        }
+        var k: usize = 0;
+        while (k < 10) {
+            if (sl_range_eq(s, start, i, names[k])) {
+                return start;
+            }
+            k += 1;
+        }
+    }
+    return SL_NONE;
+}
+
+fn sl_risky_concat(s: str, a: usize, b: usize) -> bool {
+    var quote: u8 = 0;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if (c == 43) {
+            var left = i;
+            while (left > a) {
+                left -= 1;
+                if (sl_at(s, left) == 32 or sl_at(s, left) == 9) {
+                    continue;
+                }
+                break;
+            }
+            var right = i + 1;
+            while (right < b and (sl_at(s, right) == 32 or sl_at(s, right) == 9 or sl_at(s,
+                right) == 13)) {
+                right += 1;
+            }
+            let ls = left >= a and (sl_at(s, left) == 34 or sl_at(s, left) == 39);
+            let rs = right < b and (sl_at(s, right) == 34 or sl_at(s, right) == 39);
+            if (not (ls and rs)) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sl_find_path(s: str, a: usize, b: usize) -> usize {
+    let lit = sl_literal_containing(s, a, b, "../");
+    if (lit != SL_NONE) {
+        return lit;
+    }
+    let call = sl_fs_call(s, a, b);
+    if (call != SL_NONE and sl_risky_concat(s, a, b)) {
+        return call;
+    }
+    return SL_NONE;
+}
+
+fn sl_lower_eq(c: u8, d: u8) -> bool {
+    if (c == d) {
+        return true;
+    }
+    if (c >= 65 and c <= 90 and c + 32 == d) {
+        return true;
+    }
+    return d >= 65 and d <= 90 and d + 32 == c;
+}
+
+fn sl_sql_at(s: str, a: usize, b: usize, pos: usize) -> bool {
+    let words: [4]str = [4]str{ "SELECT", "INSERT", "UPDATE", "DELETE" };
+    var wi: usize = 0;
+    while (wi < 4) {
+        let w = words[wi];
+        if (pos + @len(w) <= b) {
+            var same = true;
+            var k: usize = 0;
+            while (k < @len(w)) {
+                if (not sl_lower_eq(sl_at(s, pos + k), w[k])) {
+                    same = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (same and (pos == a or not sl_is_alpha(sl_at(s, pos - 1))) and (pos + @len(w) ==
+                b or not sl_is_alpha(sl_at(s, pos + @len(w))))) {
+                return true;
+            }
+        }
+        wi += 1;
+    }
+    return false;
+}
+
+fn sl_contains_sql(s: str, a: usize, b: usize) -> bool {
+    var i = a;
+    while (i < b) {
+        if (sl_sql_at(s, a, b, i)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sl_plus_outside(s: str, a: usize, b: usize) -> bool {
+    var quote: u8 = 0;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+        } else if (c == 43) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sl_sql_segment(s: str, a: usize, b: usize) -> usize {
+    let words: [4]str = [4]str{ "SELECT", "INSERT", "UPDATE", "DELETE" };
+    var found = SL_NONE;
+    var wi: usize = 0;
+    while (wi < 4 and found == SL_NONE) {
+        found = sl_literal_containing(s, a, b, words[wi]);
+        wi += 1;
+    }
+    if (found == SL_NONE) {
+        var i = a;
+        while (i < b) {
+            if (sl_at(s, i) != 34) {
+                i += 1;
+                continue;
+            }
+            let close = sl_parse_string_end(s, i, b);
+            if (close == SL_NONE) {
+                break;
+            }
+            if (sl_contains_sql(s, i + 1, close)) {
+                found = i;
+                break;
+            }
+            i = close + 1;
+        }
+    }
+    if (found == SL_NONE or not sl_plus_outside(s, a, b)) {
+        return SL_NONE;
+    }
+    return found;
+}
+
+fn sl_find_sql(s: str, a: usize, b: usize) -> usize {
+    var quote: u8 = 0;
+    var seg = a;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+        } else if (c == 59) {
+            let hit = sl_sql_segment(s, seg, i);
+            if (hit != SL_NONE) {
+                return hit;
+            }
+            seg = i + 1;
+        }
+        i += 1;
+    }
+    return sl_sql_segment(s, seg, b);
+}
+
+fn sl_allow_11(s: str, code_end: usize, b: usize) -> bool {
+    if (code_end >= b) {
+        return false;
+    }
+    let at_allow = sl_index_of(s, code_end, b, "lint:allow");
+    if (at_allow == SL_NONE) {
+        return false;
+    }
+    var i = at_allow + 10;
+    if (i < b and (sl_at(s, i) == 58 or sl_at(s, i) == 61)) {
+        i += 1;
+    }
+    while (i < b) {
+        while (i < b and (sl_at(s, i) == 32 or sl_at(s, i) == 9 or sl_at(s, i) == 44 or sl_at(s,
+            i) == 59 or sl_at(s, i) == 91 or sl_at(s, i) == 93 or sl_at(s, i) == 40 or sl_at(s, i)
+            == 41)) {
+            i += 1;
+        }
+        let start = i;
+        while (i < b and not (sl_at(s, i) == 32 or sl_at(s, i) == 9 or sl_at(s, i) == 44 or
+            sl_at(s, i) == 59 or sl_at(s, i) == 91 or sl_at(s, i) == 93 or sl_at(s, i) == 40 or
+            sl_at(s, i) == 41)) {
+            i += 1;
+        }
+        if (sl_range_eq(s, start, i, "L0011")) {
+            return true;
+        }
+        if (i == start) {
+            break;
+        }
+    }
+    return false;
+}
+
+fn sl_raw_template(s: str, a: usize, b: usize) -> usize {
+    var quote: u8 = 0;
+    var block = false;
+    var first = SL_NONE;
+    var has_string = false;
+    var has_template = false;
+    var i = a;
+    while (i < b) {
+        let c = sl_at(s, i);
+        if (block) {
+            if (c == 42 and i + 1 < b and sl_at(s, i + 1) == 47) {
+                block = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (quote != 0) {
+            if (c == 92) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+                i += 1;
+                continue;
+            }
+            if (first == SL_NONE and c == 123 and i + 2 < b and sl_at(s, i + 1) == 123 and sl_at(
+                s, i + 2) == 123) {
+                first = i;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == 47 and i + 1 < b and sl_at(s, i + 1) == 42) {
+            block = true;
+            i += 2;
+            continue;
+        }
+        if (c == 34 or c == 39) {
+            quote = c;
+            has_string = true;
+            i += 1;
+            continue;
+        }
+        if (first == SL_NONE and c == 123 and i + 2 < b and sl_at(s, i + 1) == 123 and sl_at(s,
+            i + 2) == 123) {
+            first = i;
+        }
+        if (not has_template and i + 9 <= b and sl_range_eq(s, i, i + 9, "template_") and (i ==
+            a or not sl_is_ident(sl_at(s, i - 1)))) {
+            has_template = true;
+        }
+        i += 1;
+    }
+    if (first != SL_NONE and (has_string or has_template)) {
+        return first;
+    }
+    return SL_NONE;
+}
+
+fn sl_check_lines(path: str, src: str) -> usize {
+    var count: usize = 0;
+    var line: usize = 1;
+    var a: usize = 0;
+    while (a <= @len(src)) {
+        var b = a;
+        while (b < @len(src) and sl_at(src, b) != 10) {
+            b += 1;
+        }
+        let code_end = sl_strip_comment(src, a, b);
+        var nonspace = false;
+        var k = a;
+        while (k < code_end) {
+            let c = sl_at(src, k);
+            if (c != 32 and c != 9 and c != 13) {
+                nonspace = true;
+                break;
+            }
+            k += 1;
+        }
+        if (nonspace) {
+            var hit = SL_NONE;
+            if (not sl_allow_11(src, code_end, b)) {
+                hit = sl_raw_template(src, a, code_end);
+                if (hit != SL_NONE) {
+                    sl_warning(path, src, "L0011", line, hit - a + 1, 1,
+                        "raw template interpolation '{{{' bypasses HTML escaping; only use with trusted HTML (`unsafe_html`)",
+                        "", "");
+                    count += 1;
+                }
+            }
+            hit = sl_find_secret(src, a, code_end);
+            if (hit != SL_NONE) {
+                sl_warning(path, src, "L0007", line, hit - a + 1, 1,
+                    "hardcoded secret in string literal (length >= 8); load it from config/env instead",
+                    "", "");
+                count += 1;
+            }
+            hit = sl_find_path(src, a, code_end);
+            if (hit != SL_NONE) {
+                sl_warning(path, src, "L0008", line, hit - a + 1, 1,
+                    "possible path traversal: '..' literal or user input concatenated into a filesystem call",
+                    "", "");
+                count += 1;
+            }
+            hit = sl_find_sql(src, a, code_end);
+            if (hit != SL_NONE) {
+                sl_warning(path, src, "L0009", line, hit - a + 1, 1,
+                    "SQL statement built by string concatenation; use parameterized queries", "", "");
+                count += 1;
+            }
+        }
+        if (b == @len(src)) {
+            break;
+        }
+        a = b + 1;
+        line += 1;
+    }
+    return count;
+}
+
+pub fn lint_source(path: str, src: str, toks: *mut selflex.Tok, n: usize) -> usize {
+    var count = sl_check_lines(path, src);
+    count += sl_check_functions(path, src, toks, n);
+    count += sl_check_error_sets(path, src, toks, n);
+    return count;
+}
+
+fn sl_prev_code(toks: *mut selflex.Tok, from: usize) -> usize {
+    var i = from;
+    while (i > 0) {
+        i -= 1;
+        if (not sl_is_trivia((*(toks + i)).tag)) {
+            return i;
+        }
+    }
+    return SL_NONE;
+}
+
+fn sl_last_stmt_line(toks: *mut selflex.Tok, open: usize, close: usize) -> usize {
+    var i = sl_next_code(toks, close, open + 1);
+    var last: usize = 0;
+    while (i < close) {
+        let t = (*(toks + i));
+        if (t.line > last) {
+            last = t.line;
+        }
+        if (t.tag == SL_T_SEMI) {
+            let p = sl_prev_code(toks, i);
+            if (p != SL_NONE and (*(toks + p)).line > last) {
+                last = (*(toks + p)).line;
+            }
+            var k = i + 1;
+            while (k < close and sl_is_trivia((*(toks + k)).tag)) {
+                k += 1;
+            }
+            last = (*(toks + i)).line;
+            while (k < close and sl_next_code(toks, close, k) == k) {
+                if ((*(toks + k)).tag == SL_T_SEMI) {
+                    break;
+                }
+                last = (*(toks + k)).line;
+                k += 1;
+            }
+        }
+        i = sl_next_code(toks, close, i + 1);
+    }
+    // Reference blockEndLine uses each statement's starting span. Taking the first
+    // significant token after the preceding separator is the equivalent token rule.
+    var p = sl_prev_code(toks, close);
+    if (p != SL_NONE and p > open) {
+        if ((*(toks + p)).tag == SL_T_SEMI) {
+            p = sl_prev_code(toks, p);
+        }
+        if (p != SL_NONE and p > open) {
+            return (*(toks + p)).line;
+        }
+    }
+    return (*(toks + open)).line;
+}
+
+fn sl_check_try_blocks(path: str, src: str, toks: *mut selflex.Tok, n: usize, open: usize, close
+    : usize) -> usize {
+    var count: usize = 0;
+    var i = sl_next_code(toks, n, open + 1);
+    while (i < close) {
+        if ((*(toks + i)).tag == SL_T_TRY) {
+            var b = sl_next_code(toks, n, i + 1);
+            if (b < n and (*(toks + b)).tag == SL_T_IDENT) {
+                b = sl_next_code(toks, n, b + 1);
+            }
+            if (b < n and (*(toks + b)).tag == SL_T_LBRACE) {
+                let close_b = sl_matching_brace(toks, n, b);
+                if (close_b < n) {
+                    let last = sl_last_stmt_line(toks, b, close_b);
+                    let start = (*(toks + i));
+                    if (last > start.line and last - start.line > 5) {
+                        var hi: usize = 200;
+                        if ((*(toks + close_b)).line == start.line) {
+                            hi = (*(toks + close_b)).off + 1 - start.off;
+                        }
+                        sl_warning(path, src, "L0002", start.line, start.col, hi,
+                            "block-level `try` spans more than 5 lines", "", "");
+                        count += 1;
+                    }
+                    count += sl_check_try_blocks(path, src, toks, n, b, close_b);
+                }
+            }
+        }
+        i = sl_next_code(toks, n, i + 1);
+    }
+    return count;
+}
+
+fn sl_name_count(src: str, name: str) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i + @len(name) <= @len(src)) {
+        let pos = sl_index_of(src, i, @len(src), name);
+        if (pos == SL_NONE) {
+            break;
+        }
+        let before = pos == 0 or not sl_is_ident(sl_at(src, pos - 1));
+        let after = pos + @len(name) >= @len(src) or not sl_is_ident(sl_at(src, pos + @len(name)));
+        if (before and after) {
+            count += 1;
+            if (count > 1) {
+                return count;
+            }
+        }
+        i = pos + 1;
+    }
+    return count;
+}
+
+fn sl_check_lets(path: str, src: str, toks: *mut selflex.Tok, n: usize, open: usize, close:
+    usize) -> usize {
+    var count: usize = 0;
+    var i = sl_next_code(toks, n, open + 1);
+    while (i < close) {
+        let t = (*(toks + i));
+        if (t.tag == SL_T_LET or t.tag == SL_T_VAR) {
+            let ni = sl_next_code(toks, n, i + 1);
+            if (ni < close and (*(toks + ni)).tag == SL_T_IDENT) {
+                let nt = (*(toks + ni));
+                let name = sl_slice(src, nt.off, nt.off + nt.len);
+                var end = sl_next_code(toks, n, ni + 1);
+                while (end < close and (*(toks + end)).tag != SL_T_SEMI and (*(toks + end)).tag
+                    != SL_T_RBRACE) {
+                    end = sl_next_code(toks, n, end + 1);
+                }
+                let p = sl_prev_code(toks, end);
+                if (p != SL_NONE and (sl_at(src, nt.off) != 95) and sl_name_count(src, name) <=
+                    1) {
+                    var hi: usize = 200;
+                    if ((*(toks + p)).line == t.line) {
+                        hi = (*(toks + p)).off + (*(toks + p)).len - t.off;
+                    }
+                    sl_warning(path, src, "L0003", t.line, t.col, hi, "unused local '", name,
+                        "' (name never referenced)");
+                    count += 1;
+                }
+            }
+        }
+        i = sl_next_code(toks, n, i + 1);
+    }
+    return count;
+}
+
+// Conservative AST nesting walker. It descends while/for/bare blocks, exactly the
+// three variants visited by pipeline.maxNesting, and does not count if expressions.
+fn sl_max_nesting(toks: *mut selflex.Tok, n: usize, open: usize, close: usize, depth: usize) -> usize {
+    var max = depth;
+    var i = sl_next_code(toks, n, open + 1);
+    while (i < close) {
+        let tag = (*(toks + i)).tag;
+        if (tag == SL_T_WHILE or tag == SL_T_FOR) {
+            var b = sl_next_code(toks, n, i + 1);
+            var par: usize = 0;
+            while (b < close) {
+                let bt = (*(toks + b)).tag;
+                if (bt == 54) {
+                    par += 1;
+                }
+                if (bt == 55 and par > 0) {
+                    par -= 1;
+                }
+                if (bt == SL_T_LBRACE and par == 0) {
+                    break;
+                }
+                b = sl_next_code(toks, n, b + 1);
+            }
+            if (b < close) {
+                let cb = sl_matching_brace(toks, n, b);
+                let d = sl_max_nesting(toks, n, b, cb, depth + 1);
+                if (d > max) {
+                    max = d;
+                }
+                i = sl_next_code(toks, n, cb + 1);
+                if (i < close and (*(toks + i)).tag == SL_T_SEMI) {
+                    i = sl_next_code(toks, n, i + 1);
+                }
+                continue;
+            }
+        }
+        if (tag == SL_T_LBRACE) {
+            let cb = sl_matching_brace(toks, n, i);
+            let d = sl_max_nesting(toks, n, i, cb, depth + 1);
+            if (d > max) {
+                max = d;
+            }
+            i = sl_next_code(toks, n, cb + 1);
+            if (i < close and (*(toks + i)).tag == SL_T_SEMI) {
+                i = sl_next_code(toks, n, i + 1);
+            }
+            continue;
+        }
+        // Any other statement is opaque to pipeline.maxNesting. In particular,
+        // if/match/try/catch/struct-init braces are expressions, not block_stmt.
+        var j = i;
+        while (j < close) {
+            let jt = (*(toks + j)).tag;
+            if (jt == SL_T_LBRACE) {
+                j = sl_matching_brace(toks, n, j) + 1;
+                continue;
+            }
+            if (jt == SL_T_SEMI) {
+                j += 1;
+                break;
+            }
+            j = sl_next_code(toks, n, j + 1);
+        }
+        i = sl_next_code(toks, n, j);
+    }
+    return max;
+}
+
+fn sl_lint_module(path: str, src: str, toks: *mut selflex.Tok, n: usize) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(toks + i)).tag != SL_T_FN) {
+            i += 1;
+            continue;
+        }
+        let name_i = sl_next_code(toks, n, i + 1);
+        if (name_i >= n or (*(toks + name_i)).tag != SL_T_IDENT) {
+            i += 1;
+            continue;
+        }
+        var open = sl_next_code(toks, n, name_i + 1);
+        while (open < n and (*(toks + open)).tag != SL_T_LBRACE and (*(toks + open)).tag !=
+            SL_T_SEMI and (*(toks + open)).tag != SL_T_RBRACE) {
+            open = sl_next_code(toks, n, open + 1);
+        }
+        if (open >= n or (*(toks + open)).tag != SL_T_LBRACE) {
+            i = name_i + 1;
+            continue;
+        }
+        let close = sl_matching_brace(toks, n, open);
+        let nt = (*(toks + name_i));
+        let name = sl_slice(src, nt.off, nt.off + nt.len);
+        if (sl_max_nesting(toks, n, open, close, 0) > 4) {
+            let ft = (*(toks + i));
+            var hi: usize = 200;
+            if ((*(toks + close)).line == ft.line) {
+                hi = (*(toks + close)).off + 1 - ft.off;
+            }
+            sl_warning(path, src, "L0001", ft.line, ft.col, hi, "function '", name,
+                "' nests deeper than 4 levels");
+            count += 1;
+        }
+        count += sl_check_try_blocks(path, src, toks, n, open, close);
+        count += sl_check_lets(path, src, toks, n, open, close);
+        i = close + 1;
+    }
+    return count;
+}
+
+fn sl_make_import_path(root: str, target: str) -> str {
+    var raw = @alloc(@len(root) + @len(target) + 16) catch |e| {
+        return "";
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var n: usize = 0;
+    sl_append_str(buf, &mut n, root);
+    sl_append_byte(buf, &mut n, 47);
+    var i: usize = 4;
+    while (i < @len(target)) {
+        var c = sl_at(target, i);
+        if (c == 46) {
+            c = 47;
+        }
+        sl_append_byte(buf, &mut n, c);
+        i += 1;
+    }
+    sl_append_str(buf, &mut n, ".z");
+    return sl_result(buf, n);
+}
+
+fn sl_seen_before(seen: *mut str, count: usize, target: str) -> bool {
+    var i: usize = 0;
+    while (i < count) {
+        if (text.eql((*(seen + i)), target)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sl_lint_imports(path: str, target: str, root: str, seen: *mut str, seen_count: *mut usize,
+    total: *mut usize) -> void {
+    if ((*seen_count) >= 256 or sl_seen_before(seen, *seen_count, target)) {
+        return;
+    }
+    (*(seen + (*seen_count))) = target;
+    (*seen_count) += 1;
+    let src = fs.fs_read_file(path) catch |e| {
+        return;
+    };
+    let cap = @len(src) + 64;
+    var raw = @alloc(cap * SL_TOK_BYTES) catch |e| {
+        return;
+    };
+    let toks: *mut selflex.Tok = raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, cap, &mut errs);
+    let count = sl_lint_module(path, src, toks, n);
+    if (count > 0) {
+        sl_summary(count);
+        (*total) += count;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        if ((*(toks + i)).tag != SL_T_IMPORT) {
+            i += 1;
+            continue;
+        }
+        var j = sl_next_code(toks, n, i + 1);
+        if (j >= n or (*(toks + j)).tag != SL_T_IDENT) {
+            i += 1;
+            continue;
+        }
+        let first = (*(toks + j));
+        if (not sl_range_eq(src, first.off, first.off + first.len, "std")) {
+            i = j + 1;
+            continue;
+        }
+        let start = first.off;
+        var end = first.off + first.len;
+        j = sl_next_code(toks, n, j + 1);
+        while (j + 1 < n and (*(toks + j)).tag == SL_T_DOT) {
+            let ni = sl_next_code(toks, n, j + 1);
+            if (ni >= n or (*(toks + ni)).tag != SL_T_IDENT) {
+                break;
+            }
+            end = (*(toks + ni)).off + (*(toks + ni)).len;
+            j = sl_next_code(toks, n, ni + 1);
+        }
+        let modname = sl_slice(src, start, end);
+        let ipath = sl_make_import_path(root, modname);
+        sl_lint_imports(ipath, modname, root, seen, seen_count, total);
+        i = j + 1;
+    }
+}
+
+pub fn lint_file(path: str) -> usize {
+    let src = fs.fs_read_file(path) catch |e| {
+        io.eprintln("zlint: cannot read input file");
+        return 0;
+    };
+    let cap = @len(src) + 64;
+    var raw = @alloc(cap * SL_TOK_BYTES) catch |e| {
+        io.eprintln("zlint: token allocation failed");
+        return 0;
+    };
+    let toks: *mut selflex.Tok = raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, cap, &mut errs);
+    var total = lint_source(path, src, toks, n);
+    if (total > 0) {
+        sl_summary(total);
+    }
+    var root = process.proc_env("Z_STD_DIR") orelse "/home/ZLanguage/std";
+    var seen_raw = @alloc(256 * 16) catch |e| {
+        sl_final_summary(total, false);
+        return total;
+    };
+    let seen: *mut str = seen_raw as *mut str;
+    var seen_count: usize = 0;
+    sl_lint_imports(path, path, root, seen, &mut seen_count, &mut total);
+    sl_final_summary(total, false);
+    return total;
+}

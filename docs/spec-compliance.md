@@ -16764,3 +16764,37 @@ z --version              # z 0.1.0
 - `z fmt` **默认分派**仍走 Zig（接线要动 `compiler/src/main.zig`，别人工作区，未碰 ✗）
 - **Z 版 `z lint`**：未做 ✗（M3，下一步）
 - **初始种子**仍需一次 Zig（自举语言的固有性质；保留预构建种子后零 Zig ✓）
+
+## 附 691：M3-316（2026-12-10）— **M3：Z 版 `z lint`**（L0001–L0009 + L0011）
+
+### 一、能力
+
+- **`std/selflint.z`**：Z linter —— **L0001–L0009、L0011 十条规则全部实现**（嵌套/块级 try/未使用/错误转发/边界 try/未用变体/硬编码密钥/路径穿越/SQL 拼接/…），含告警排版、行列、caret、import 模块 lint ✓
+- **`selfhost/z.z`**：新增 `z lint <path>`（接入统一 CLI ✓）
+- **`tools/lint_parity.sh`**：分别测量**完整 stdout+stderr** 与**纯 lint 诊断**，差异响亮返回非零 ✓
+
+### 二、实测（我独立复核）
+
+| 项 | 结果 |
+|---|---|
+| 十条规则独立探针 | **lint 诊断全部逐字节一致** ✅ |
+| **正向语料 parity** | **full identical 135 / differs 0**（tests/cases 57 + examples 9 + std 60 + 其它）✅（我独立跑 `--valid-only`）|
+| `z check` | `selflint.z`、`selfhost/z.z` **ok** ✅ |
+| `fmt_check` / `fib` | **OK (422 files)** / **PASS (22 条)** ✅ |
+| **完整门禁** | 我独立跑：**384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 自举验证 / docs / 定点 | 子 agent：126/0/1、PASS、定点 SHA256 两路一致 ✅ |
+
+### 三、**负向语料差异（如实具名，不标通过）**
+
+全集含负向：`full identical 135 / differs 84`；`lint identical 193 / differs 26`
+⇒ 参考实现还跑完整 parser/checker 并输出 E 诊断；其中 **26 个文件在 check 失败后跳过 L0001–L0003**，
+而 Z linter 尚未跑完整 checker，**未将这些差异标为通过** ✓
+**下一片建议**：给 `selfcheck` 加**静默、结构化的"检查成功/失败"查询**，在无效源码上正确抑制 L0001–L0003 ✓
+
+### 四、至此（M3-316）
+
+**"全部 Z 化"剩余**：
+- fmt 幂等 ✅（149/0）、统一 CLI ✅、lint ✅（正向 135/0）
+- **lint 的负向抑制**（selfcheck 结构化查询，下一片）
+- **`z fmt` 默认分派**（要动 `compiler/src/main.zig`，别人工作区 ✗）
+- **初始种子**仍需一次 Zig（固有；保留预构建种子后零 Zig ✓）

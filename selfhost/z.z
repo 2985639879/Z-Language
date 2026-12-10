@@ -6,6 +6,7 @@ module main;
 //   z ast [--stmts] <file...>
 //   z diag <file...>
 //   z fmt [--write] <path>
+//   z lint <path>
 //   z --version
 
 import std.fs;
@@ -14,6 +15,7 @@ import std.process;
 import std.selfcheck;
 import std.selfexpr;
 import std.selffmt;
+import std.selflint;
 import std.selfparse;
 import std.text;
 
@@ -332,9 +334,18 @@ fn cmd_fmt() -> i32 {
     return 0;
 }
 
+fn cmd_lint() -> i32 {
+    if (process.proc_argc() != 3) {
+        io.eprintln("usage: zlint <path>");
+        return 2;
+    }
+    selflint.lint_file(process.proc_arg(2));
+    return 0;
+}
+
 fn main() -> i32 {
     if (process.proc_argc() < 2) {
-        io.eprintln("usage: z <build|ast|diag|fmt|--version> [args]");
+        io.eprintln("usage: z <build|ast|diag|fmt|lint|--version> [args]");
         return 2;
     }
     let cmd = process.proc_arg(1);
@@ -350,10 +361,13 @@ fn main() -> i32 {
     if (text.eql(cmd, "fmt")) {
         return cmd_fmt();
     }
+    if (text.eql(cmd, "lint")) {
+        return cmd_lint();
+    }
     if (text.eql(cmd, "--version")) {
         io.println("z 0.1.0");
         return 0;
     }
-    io.eprintln("usage: z <build|ast|diag|fmt|--version> [args]");
+    io.eprintln("usage: z <build|ast|diag|fmt|lint|--version> [args]");
     return 2;
 }
