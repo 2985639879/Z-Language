@@ -16798,3 +16798,35 @@ z --version              # z 0.1.0
 - **lint 的负向抑制**（selfcheck 结构化查询，下一片）
 - **`z fmt` 默认分派**（要动 `compiler/src/main.zig`，别人工作区 ✗）
 - **初始种子**仍需一次 Zig（固有；保留预构建种子后零 Zig ✓）
+
+## 附 692：M3-317（2026-12-11）— **lint 的无效源码抑制**（M3 收尾）：lint-only 差异 **26 → 0**
+
+### 一、能力
+
+- **`std/selfcheck.z`**：新增**静默** `check_status(len, src) -> usize`（0 = 通过；非 0 = 有诊断）—— **不打印任何东西**，原 `scan` 打印行为不变 ✓
+- **`std/selflint.z`**：先预检**完整 import 闭包**，任一 `check_status != 0` ⇒ **全部跳过 L0001–L0003**（对齐 compileUnit 整体失败语义 ✓）；其它规则照常 ✓
+- 顺带补：**无类型十进制整数溢出**状态（消除最后一条 lint 差异 ✓）
+
+### 二、实测（我独立复核）
+
+| 测量 | 改前 | 改后 |
+|---|---|---|
+| 全集 **lint** | 193 / **26** | **219 / 0** ✅（我独立跑）|
+| `--valid-only` full/lint | — | **135 / 0** ✅ |
+| 全集 **full** | 135 / **84** | 135 / **84**（未变 —— 见下）|
+| 三个 `z check` | — | **ok** ✅ |
+| `fmt_check` | — | **OK (422 files)** ✅ |
+| 完整门禁 / 自举验证 / docs / fib / 定点 | 子 agent：384/0、126/0/1、PASS、PASS(22)、SHA256 两路一致 ✅ |
+
+### 三、**full 84 的差异（如实具名，不宣称 full parity）**
+
+**83 个 negative 文件 + L0009 探针**仍缺**参考的完整 E 诊断**（源码行/caret/message 正文）——
+当前 `selfcheck` **不是完整的 parser/checker** ⇒ 这部分**不能诚实宣称 full parity** ✗
+⇒ 若要补齐 full parity，需要把 `selfcheck` 的**诊断正文**也对齐（**下一片**，工作量相当于把 checker 的完整诊断 Z 化）
+
+### 四、至此（M3-317）
+
+**"全部 Z 化"剩余**：
+1. **full parity 的 E 诊断正文**（83 negative + L0009）✗ 下一片
+2. `z fmt` 默认分派（`compiler/src/main.zig`，别人工作区 ✗）
+3. 初始种子仍需一次 Zig（固有 ✓）

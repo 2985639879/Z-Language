@@ -9,6 +9,7 @@
 //! 命名约定：内部函数一律带 `sc_` 前缀（Z 的私有名没有模块限定，避免与其他 std 模块重名）。
 
 import std.io;
+import std.obs_rt;
 import std.selflex;
 import std.text;
 
@@ -263,6 +264,13 @@ fn sc_is_trivia(t: usize) -> bool {
 }
 
 fn sc_report(code: str, line: usize, col: usize) -> void {
+    // 静默查询模式（`check_status`）：同一套扫描逻辑只回传状态，不产生任何输出。
+    // 标志放在进程级静态槽里（stdlib 单例的既有做法，RFC-0012）：Z 没有模块级
+    // `var`，而逐层给 ~50 个内部函数加参数会改动整条扫描链路；单线程 lint 进程里
+    // set/restore 足够。
+    if (obs_rt.zrt_static_slot_get(SC_QUIET_SLOT) != 0) {
+        return;
+    }
     io.print(code);
     io.print(" ");
     io.print_int(line as i64);
@@ -533,6 +541,122 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_bodies(toks, n);
     @free(toks_raw, alloc_size * SC_TOK_BYTES);
     return count;
+}
+
+/// `check_status` 用的进程级静态槽（RFC-0012 的 0..15 中 13 目前未被 std/ 使用；
+/// 14/15 分别被 std.mem/refcount 占用，详见 grep `static_slot`）。
+const SC_QUIET_SLOT: i32 = 13;
+
+/// Compare a pure decimal integer token with a decimal upper bound, ignoring leading
+/// zeroes. Returns true only when the token is definitely greater; non-decimal spellings
+/// are left to the real checker.
+fn sc_status_dec_gt(base: *mut u8, t: selflex.Tok, bound: str) -> bool {
+    let txt = sc_name_at(base, t);
+    var first: usize = 0;
+    while (first + 1 < @len(txt) and txt[first] == 48) {
+        first += 1;
+    }
+    var i = first;
+    while (i < @len(txt)) {
+        if (txt[i] < 48 or txt[i] > 57) {
+            return false;
+        }
+        i += 1;
+    }
+    let digits = @len(txt) - first;
+    if (digits != @len(bound)) {
+        return digits > @len(bound);
+    }
+    i = 0;
+    while (i < digits) {
+        let a = txt[first + i];
+        let b = bound[i];
+        if (a != b) {
+            return a > b;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Status-only supplement for integer inference overflow. `scan` intentionally keeps its
+/// historical diagnostic surface; this query additionally recognizes the two untyped
+/// decimal bounds (u64 max and i64 min magnitude) so lint can suppress AST warnings on
+/// the same invalid files as the reference.
+fn sc_status_integer_overflow(alloc_size: usize, src: str) -> usize {
+    var src_local = src;
+    let base = (&mut src_local[0]) as *mut u8;
+    var raw = @alloc(alloc_size * SC_TOK_BYTES) catch |e| {
+        return 1;
+    };
+    let toks: *mut selflex.Tok = raw as *mut selflex.Tok;
+    var errs: usize = 0;
+    let n = selflex.lex_into(src, toks, alloc_size, &mut errs);
+    if (sc_retag(toks, n) == false) {
+        @free(raw, alloc_size * SC_TOK_BYTES);
+        return 1;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == SC_T_kw_let or t.tag == SC_T_kw_var) {
+            var k = i + 1;
+            while (k < n and sc_is_trivia(sc_tk(toks, k).tag)) {
+                k += 1;
+            }
+            if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
+                var eq = k + 1;
+                while (eq < n and sc_is_trivia(sc_tk(toks, eq).tag)) {
+                    eq += 1;
+                }
+                // Typed declarations are checked by the real type checker; this small
+                // supplement is deliberately limited to inference (`let x = ...`).
+                if (eq < n and sc_tk(toks, eq).tag == SC_T_eq) {
+                    var v = eq + 1;
+                    while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                        v += 1;
+                    }
+                    var negative = false;
+                    if (v < n and sc_tk(toks, v).tag == SC_T_minus) {
+                        negative = true;
+                        v += 1;
+                        while (v < n and sc_is_trivia(sc_tk(toks, v).tag)) {
+                            v += 1;
+                        }
+                    }
+                    if (v < n and sc_tk(toks, v).tag == SC_T_int_lit) {
+                        var bound: str = "18446744073709551615";
+                        if (negative) {
+                            bound = "9223372036854775808";
+                        }
+                        if (sc_status_dec_gt(base, sc_tk(toks, v), bound)) {
+                            @free(raw, alloc_size * SC_TOK_BYTES);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    @free(raw, alloc_size * SC_TOK_BYTES);
+    return 0;
+}
+
+/// 静默、结构化的检查状态查询：运行与 `scan` 完全相同的诊断扫描，但**不打印任何
+/// 东西**，只回传状态。
+///   0 = 扫描通过（没有诊断）
+///   非 0 = 有诊断/失败
+/// 已知限制：`scan` 在 token/表分配失败时也返回 0；本查询对自身的补充扫描把分配
+/// 失败视为失败，但不改变 `scan` 的公开行为。
+pub fn check_status(alloc_size: usize, src: str) -> usize {
+    let prev = obs_rt.zrt_static_slot_set(SC_QUIET_SLOT, 1);
+    let status = scan(alloc_size, src);
+    let _ = obs_rt.zrt_static_slot_set(SC_QUIET_SLOT, prev);
+    if (status != 0) {
+        return status;
+    }
+    return sc_status_integer_overflow(alloc_size, src);
 }
 
 /// 收集「已声明名字」的扁平集合（顶层声明 + 所有 let/var/参数名 + import 模块名）。
