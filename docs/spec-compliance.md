@@ -16612,3 +16612,41 @@ x25519_dh:          5 行一致 ✓（未弄坏）
 
 `/tmp` 路径冲突（`/tmp/vs` 变目录）+ stale 二进制 ⇒ 我曾误判 4 个用例"全错" ✗
 ⇒ **独立目录 + 先重建 zself 再测** 后全部正确 ✓ **纪律最终成型** ✓
+
+## 附 687：M3-313（2026-12-10）— **"全部 Z 化"现状勘察与里程碑阶梯**
+
+### 一、勘察结论：**编译工具链（lex → parse → check → codegen → driver）已经全部用 Z 写** ✓
+
+| 阶段 | Z 侧实现 | 现状与验证 |
+|---|---|---|
+| **词法（lexer）** | `std/selflex.z`（1333 行）| ✅ 已有；门禁对齐 |
+| **语法（parser）** | `std/selfparse.z`（11249 行）+ `selfhost/ast.z`（`zast` CLI）| ✅ **与 Zig 参考逐字节对齐**：语句/表达式 **61/61**、声明级 **124/124**（门禁第 56 项）✅ |
+| **类型检查（checker）** | `std/selfcheck.z`（11058 行）+ `selfhost/diag.z` | ✅ 已接入 `--cc=self`（默认**建议级**诊断；`--deny-selfcheck` 升级为硬失败 ✓）|
+| **代码生成（backend）** | `std/selfexpr.z`（50454 行）| ✅ 自举定点；16 个 refused 用例全解锁；`fib` 22 指令 |
+| **驱动（driver）** | `selfhost/calc.z` → `zself` | ✅ **实测：不经 Zig `z` CLI 直接编译，64/66 个语料文件成功** ✓ |
+
+**实测基线（本轮）**：`./zig-out/bin/zself /tmp/direct_hello.bin @examples/hello.z` → 输出 `hello, Z!` ✓
+`zself` 对 `tests/cases/*.z` + `examples/*.z`（66 个）直接编译 **64/66 成功** ✓（2 个失败是负向用例 ✓）
+
+### 二、**剩余仍是 Zig 的部分**（"全部 Z 化"的真正剩余面）
+
+| 项 | 现状 | 是否阻塞自举 |
+|---|---|---|
+| **初始 bootstrap 种子** | 第一次拿到 `zself` 需要 Zig 的 `z build`（参考通道）+ `zig cc` | ⚠️ **是**（这是"从零不需要 Zig"的唯一剩余依赖；一旦有任何 `zself`，后续全部 Z）|
+| **`z fmt`** | `compiler/src/fmt.z`（Zig）—— **无 Z 版** ✗ | 否（格式化不影响编译）|
+| **`z lint`** | Zig ✗ | 否 |
+| **语言服务 / IDE**（`z lsp`、`zide`）| Zig（`compiler/src/langsrv/*`、`ide/*`）✗ | 否（用户明确"不用管 IDE" ✓）|
+| **参考 oracle** | `compiler/src/*.zig` 保留作对照 ✓ | 否（oracle 不是生产依赖 ✓）|
+
+### 三、里程碑阶梯（建议的推进顺序）
+
+1. **M1：编译工具链全 Z** —— **已完成** ✓（本节实测）
+2. **M2：Z 版 `z fmt`** —— 与 Zig `fmt.z` **逐字节对齐**（语料 oracle 现成）✗ 待做（工作量最大，格式化是完整 pretty-printer）
+3. **M3：Z 版 `z lint`** —— 与参考对齐 ✗ 待做
+4. **M4：Z 版 CLI（编译/检查/ast/diag 子命令合一）** —— 让 `zself`/`zast`/`zdiag` 合为一个 Z 可执行文件（现在分几个）✗ 待做（相对小）
+5. **M5：初始种子的 Zig 依赖** —— 无法彻底消除（任何自举语言都需要一个初始编译器）；
+   **可做到**：保留一份**预构建的 `zself` 二进制作种子**（`zig-out/bin/zself`），后续 **零 Zig** ✓
+
+### 四、下一步切片建议
+
+先做 **M4（Z 版统一 CLI）** —— 小、独立、立刻可验证 ✓；再做 **M2（fmt）** —— 大但有 oracle ✓
