@@ -964,6 +964,10 @@ fn sd_message(b: *mut SD_Buf, src: str, d: SD_Diag) -> void {
         return;
     }
     if (text.eql(d.code, "E0202")) {
+        if (c == 34 and sd_find(src, p, e, " + ") <= e) {
+            sd_add(b, "arithmetic requires numeric operands, found 'str' and 'str'");
+            return;
+        }
         let integer_ty = sd_integer_expected(src, a, p);
         if (sd_int_type(integer_ty) and (c >= 48 and c <= 57 or c == 45)) {
             sd_add(b, "integer value ");

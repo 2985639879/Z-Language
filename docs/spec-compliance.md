@@ -16880,3 +16880,44 @@ path:line:col: error[CODE]: <message>
 1. 唯一 full 差异 = 既有 **L0009 探针**（SQL 拼接规则的诊断正文字样）
 2. `z fmt` 默认分派（`compiler/src/main.zig`，别人工作区 ✗）
 3. 初始种子仍需一次 Zig（固有 ✓）
+
+## 附 694：M3-319（2026-12-11）— **最后一个 full 差异关闭**：`str + str` 的 `E0202` ⇒ **full parity 221/0**
+
+### 一、能力
+
+`str + str` 的 `+`（字符串字面量 `+` 已声明 `str` 的标识符）⇒ Z 侧 `z diag` 输出与参考 `z check` **逐字节一致**：
+```
+error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
+  <源码行 + caret 列号/宽度一致>
+1 error(s), 0 warning(s)
+```
+**不误伤**合法 `i32 + i32`（check ok、diag 无输出、rc=0）✓
+
+改动：`std/selfcheck.z:1380`（识别形态、记录位置）+ `std/selfdiag.z:966`（输出消息正文）✓
+
+### 二、实测（我独立复核）
+
+| 测量 | 结果 |
+|---|---|
+| 探针两通道输出 | **逐字节一致** ✅ |
+| **全集 full** | **221 identical / 0 differs** ✅（我独立跑）|
+| **全集 lint** | **221 / 0** ✅ |
+| `--valid-only` | **137/0** ✅ |
+| `fmt_check` / `docs_check` | **OK (424 files)** / **PASS** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0，我独立跑）✅ |
+| 自举验证 / 定点 / `z check` | 126/0/1、SHA256 两路一致、6 文件全 ok ✅ |
+
+### 三、至此（M3-319）：**"全部 Z 化"的编译/检查/诊断/格式化全部 Z 化且字节对齐**
+
+| 里程碑 | 状态 |
+|---|---|
+| M1 编译工具链全 Z | ✅ lex/parse/check/codegen/driver |
+| M2 fmt（幂等）| ✅ 149/0 |
+| M3 lint | ✅ 10 规则、正向 135/0、抑制后 219/0 |
+| **完整诊断正文** | ✅ **full 221/0**、**lint 221/0** |
+| M4 统一 CLI | ✅ build/ast/diag/fmt 逐字节一致 |
+
+**仍属 Zig 的**（如实）：
+1. `z fmt` **默认分派**（`compiler/src/main.zig`，别人工作区 ✗）
+2. **初始 bootstrap 种子**仍需一次 Zig（固有 ✓ 保留预构建种子后零 Zig ✓）
+3. 参考 oracle（`compiler/src/*.zig`）—— 保留作对照，不是生产依赖 ✓

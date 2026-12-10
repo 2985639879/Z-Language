@@ -530,6 +530,8 @@ pub fn scan(alloc_size: usize, src: str) -> usize {
     count += sc_scan_field_type_mismatch(toks, n, base);
     // --- 聚合/原始类型的初始化形态不相容
     count += sc_scan_decl_init_shape(toks, n, base);
+    // --- 字符串与字符串的算术（`str + str`）
+    count += sc_scan_str_arithmetic(toks, n, base);
     // --- 声明类型与字面量种类不相容
     count += sc_scan_literal_mismatch(toks, n, base);
     // --- 未知字段：`let x = Type{...}` 后 `x.field` 中 field 不是 Type 的成员
@@ -1373,6 +1375,49 @@ fn sc_lit_kind(t: usize) -> usize {
         return 5;
     }
     return 0;
+}
+
+/// `NAME: str` 的声明证据（参数或局部绑定）；只认紧邻 `:` 的原始类型名。
+fn sc_decl_is_str(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name: selflex.Tok) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        let t = sc_tk(toks, i);
+        if (t.tag == SC_T_ident and t.len == name.len and blk_eq(src_base, t.off, name.off, name
+            .len)) {
+            let c = sc_nn(toks, n, i + 1);
+            if (c < n and sc_tk(toks, c).tag == SC_T_colon) {
+                let ty = sc_nn(toks, n, c + 1);
+                if (ty < n and sc_tk(toks, ty).tag == SC_T_ident and text.eql(sc_name_at(
+                    src_base, sc_tk(toks, ty)), "str")) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// 字符串字面量与已证明为 `str` 的标识符做 `+` → E0202；报在整个算术表达式起点。
+fn sc_scan_str_arithmetic(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        let lhs = sc_tk(toks, i);
+        if (lhs.tag == SC_T_string_lit) {
+            let op = sc_nn(toks, n, i + 1);
+            if (op < n and sc_tk(toks, op).tag == SC_T_plus) {
+                let r = sc_nn(toks, n, op + 1);
+                if (r < n and sc_tk(toks, r).tag == SC_T_ident and sc_decl_is_str(toks, n,
+                    src_base, sc_tk(toks, r))) {
+                    sc_report("E0202", lhs.line, lhs.col);
+                    count += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return count;
 }
 
 /// `let x: <原始类型> = <字面量>` 且两者种类不相容 → E0202（报在字面量上）。
