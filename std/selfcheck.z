@@ -951,7 +951,7 @@ fn sc_members_build(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, t_off: 
     return nt;
 }
 
-/// 在成员索引里查类型 `ty`，返回类型条目下标（找不到返回 `usize_max()`）。
+/// 在成员索引里查类型 `ty`，返回类型条目下标（找不到返回 `sc_usize_max()`）。
 fn sc_members_find(src_base: *mut u8, t_off: *mut usize, t_len: *mut usize, nt: usize, ty: str) -> usize {
     let ln = @len(ty);
     var q: usize = 0;
@@ -961,7 +961,7 @@ fn sc_members_find(src_base: *mut u8, t_off: *mut usize, t_len: *mut usize, nt: 
         }
         q += 1;
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 /// 源码区间 `[off, off+len)` 的字节是否等于字符串 `s`（`s` 的长度须已等于 `len`）。
@@ -1063,7 +1063,7 @@ fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                         let te0 = sc_members_find(src_base, t_off, t_len, nt, tyn);
                         var mst0: usize = 0;
                         var nm0: usize = 0;
-                        if (te0 != usize_max()) {
+                        if (te0 != sc_usize_max()) {
                             mst0 = *(t_start + te0);
                             nm0 = *(t_cnt + te0);
                         }
@@ -1141,7 +1141,7 @@ fn sc_scan_unknown_field(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                             let te1 = sc_members_find(src_base, t_off, t_len, nt, ty);
                             var mst1: usize = 0;
                             var nm: usize = 0;
-                            if (te1 != usize_max()) {
+                            if (te1 != sc_usize_max()) {
                                 mst1 = *(t_start + te1);
                                 nm = *(t_cnt + te1);
                             }
@@ -3940,7 +3940,7 @@ fn sc_collect_fallible_names(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                 let fname = sc_tk(toks, k);
                 // 找 `->`
                 var m = k + 1;
-                var arrow = usize_max();
+                var arrow = sc_usize_max();
                 var guard: usize = 0;
                 while (m < n and guard < 128) {
                     guard += 1;
@@ -3954,7 +3954,7 @@ fn sc_collect_fallible_names(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                     }
                     m += 1;
                 }
-                if (arrow != usize_max() and arrow + 1 < n) {
+                if (arrow != sc_usize_max() and arrow + 1 < n) {
                     var r1 = arrow + 1;
                     while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
                         r1 += 1;
@@ -3978,7 +3978,7 @@ fn sc_collect_fallible_names(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
     return count;
 }
 
-fn usize_max() -> usize {
+fn sc_usize_max() -> usize {
     return 0xffffffffffffffff;
 }
 
@@ -4015,7 +4015,7 @@ fn sc_scan_unhandled_fallible(toks: *mut selflex.Tok, n: usize, src_base: *mut u
                     // 找到匹配的 `)`，其后必须是 `;`（处理未被处理）
                     var depth: usize = 0;
                     var q = k;
-                    var close = usize_max();
+                    var close = sc_usize_max();
                     while (q < n) {
                         let tq = sc_tk(toks, q);
                         if (tq.tag == SC_T_l_paren) {
@@ -4029,7 +4029,7 @@ fn sc_scan_unhandled_fallible(toks: *mut selflex.Tok, n: usize, src_base: *mut u
                         }
                         q += 1;
                     }
-                    if (close != usize_max()) {
+                    if (close != sc_usize_max()) {
                         var w = close + 1;
                         while (w < n and sc_is_trivia(sc_tk(toks, w).tag)) {
                             w += 1;
@@ -4065,7 +4065,7 @@ fn sc_collect_nullable_fns(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
             }
             if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
                 var m = k + 1;
-                var arrow = usize_max();
+                var arrow = sc_usize_max();
                 var guard: usize = 0;
                 while (m < n and guard < 128) {
                     guard += 1;
@@ -4079,7 +4079,7 @@ fn sc_collect_nullable_fns(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
                     }
                     m += 1;
                 }
-                if (arrow != usize_max()) {
+                if (arrow != sc_usize_max()) {
                     var r1 = arrow + 1;
                     while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
                         r1 += 1;
@@ -4255,9 +4255,9 @@ fn sc_collect_import_aliases(toks: *mut selflex.Tok, n: usize, ao: *mut usize, a
             i += 1;
             continue;
         }
-        var last_off = usize_max();
+        var last_off = sc_usize_max();
         var last_len: usize = 0;
-        var as_off = usize_max();
+        var as_off = sc_usize_max();
         var as_len: usize = 0;
         var saw_as = false;
         var j = i + 1;
@@ -4271,7 +4271,7 @@ fn sc_collect_import_aliases(toks: *mut selflex.Tok, n: usize, ao: *mut usize, a
                     saw_as = true;
                 } else if (tj.tag == SC_T_ident) {
                     if (saw_as) {
-                        if (as_off == usize_max()) {
+                        if (as_off == sc_usize_max()) {
                             as_off = tj.off;
                             as_len = tj.len;
                         }
@@ -4283,10 +4283,10 @@ fn sc_collect_import_aliases(toks: *mut selflex.Tok, n: usize, ao: *mut usize, a
             }
             j += 1;
         }
-        if (last_off != usize_max() and count < cap) {
+        if (last_off != sc_usize_max() and count < cap) {
             *(mo + count) = last_off;
             * (ml + count) = last_len;
-            if (as_off != usize_max()) {
+            if (as_off != sc_usize_max()) {
                 *(ao + count) = as_off;
                 * (al + count) = as_len;
             } else {
@@ -4410,7 +4410,7 @@ fn sc_let_is_xmod_nullable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
     }
     // 别名 → 模块末段（只认本文件真的 import 过的模块）
     var ie: usize = 0;
-    var moff = usize_max();
+    var moff = sc_usize_max();
     var mlen: usize = 0;
     while (ie < nimp) {
         if (sc_same_name(src_base, ta, *(ao + ie), *(al + ie))) {
@@ -4420,7 +4420,7 @@ fn sc_let_is_xmod_nullable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
         }
         ie += 1;
     }
-    if (moff == usize_max()) {
+    if (moff == sc_usize_max()) {
         return false;
     }
     if (sc_xmod_nullable_fn(src_base, moff, mlen, tf.off, tf.len) == false) {
@@ -4429,7 +4429,7 @@ fn sc_let_is_xmod_nullable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
     // 实参表闭合后必须紧跟 `;`：被 `orelse` / `.?` / `catch` / `as` 处理过就不算可空
     var depth: usize = 0;
     var q = lp;
-    var close = usize_max();
+    var close = sc_usize_max();
     while (q < n) {
         let tq = sc_tk(toks, q);
         if (tq.tag == SC_T_l_paren) {
@@ -4443,7 +4443,7 @@ fn sc_let_is_xmod_nullable(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, 
         }
         q += 1;
     }
-    if (close == usize_max()) {
+    if (close == sc_usize_max()) {
         return false;
     }
     var w = close + 1;
@@ -4527,7 +4527,7 @@ fn sc_scan_xmod_nullable_value(toks: *mut selflex.Tok, n: usize, src_base: *mut 
             }
         } else if (t2.tag == SC_T_kw_fn) {
             var k = i2 + 1;
-            var lp = usize_max();
+            var lp = sc_usize_max();
             var guard: usize = 0;
             while (k < n and guard < 96) {
                 guard += 1;
@@ -4542,7 +4542,7 @@ fn sc_scan_xmod_nullable_value(toks: *mut selflex.Tok, n: usize, src_base: *mut 
                 }
                 k += 1;
             }
-            if (lp != usize_max()) {
+            if (lp != sc_usize_max()) {
                 var depth: usize = 0;
                 var q = lp;
                 while (q < n) {
@@ -4857,7 +4857,7 @@ fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
             cur_set_off = 0;
             cur_set_len = 0;
             var m = i + 1;
-            var arrow = usize_max();
+            var arrow = sc_usize_max();
             var guard: usize = 0;
             while (m < n and guard < 128) {
                 guard += 1;
@@ -4871,7 +4871,7 @@ fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                 }
                 m += 1;
             }
-            if (arrow != usize_max() and arrow + 1 < n) {
+            if (arrow != sc_usize_max() and arrow + 1 < n) {
                 var r1 = arrow + 1;
                 while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
                     r1 += 1;
@@ -4948,7 +4948,7 @@ fn sc_scan_bad_error_variant(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                             if (ptn_tok[1] > 0) {
                                 let lay = sc_struct_layout(toks, n, src_base, ptn_tok[0],
                                     ptn_tok[1]);
-                                if (lay[0] == 1 or (lay[1] != usize_max() and lay[1] > 8)) {
+                                if (lay[0] == 1 or (lay[1] != sc_usize_max() and lay[1] > 8)) {
                                     skip_arity = true;
                                 }
                             } else {
@@ -5004,7 +5004,7 @@ fn sc_collect_fn_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, fo: *
             if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
                 let fnt = sc_tk(toks, k);
                 var m = k + 1;
-                var arrow = usize_max();
+                var arrow = sc_usize_max();
                 var guard: usize = 0;
                 while (m < n and guard < 128) {
                     guard += 1;
@@ -5018,7 +5018,7 @@ fn sc_collect_fn_sets(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, fo: *
                     }
                     m += 1;
                 }
-                if (arrow != usize_max() and arrow + 1 < n) {
+                if (arrow != sc_usize_max() and arrow + 1 < n) {
                     var r1 = arrow + 1;
                     while (r1 < n and sc_is_trivia(sc_tk(toks, r1).tag)) {
                         r1 += 1;
@@ -5112,7 +5112,7 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                         // 匹配到 `(`
                         var depth: usize = 0;
                         var r = q + 1;
-                        var open = usize_max();
+                        var open = sc_usize_max();
                         while (r > 0) {
                             r -= 1;
                             let tr = sc_tk(toks, r);
@@ -5126,7 +5126,7 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                                 }
                             }
                         }
-                        if (open != usize_max() and open > 0) {
+                        if (open != sc_usize_max() and open > 0) {
                             var ci = open;
                             while (ci > 0) {
                                 ci -= 1;
@@ -5145,7 +5145,7 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                     if (callee_len > 0) {
                         // 查该函数的错误集（len 0 = any）
                         var set_off: usize = 0;
-                        var set_len: usize = usize_max();
+                        var set_len: usize = sc_usize_max();
                         var d: usize = 0;
                         while (d < nfn) {
                             if (*(p_fl + d) == callee_len and blk_eq(src_base, *(p_fo + d),
@@ -5156,10 +5156,10 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                             }
                             d += 1;
                         }
-                        if (set_len != usize_max()) {
+                        if (set_len != sc_usize_max()) {
                             // 找 `match <bind> {`
                             var m = b2 + 1;
-                            var match_tok = usize_max();
+                            var match_tok = sc_usize_max();
                             var guard2: usize = 0;
                             while (m < n and guard2 < 64) {
                                 guard2 += 1;
@@ -5170,7 +5170,7 @@ fn sc_scan_error_match_exhaustive(toks: *mut selflex.Tok, n: usize, src_base: *m
                                 }
                                 m += 1;
                             }
-                            if (match_tok != usize_max()) {
+                            if (match_tok != sc_usize_max()) {
                                 // 收集 match 臂的变体名与 `else`/`_`
                                 var has_else = false;
                                 var arm_off = sc_zero_syms();
@@ -5430,7 +5430,7 @@ fn sc_prim_width(name: str) -> usize {
     return 0;
 }
 
-/// 计算某模块级 struct 的布局：返回 [has_ptr, size]（size 未知时返回 usize_max()）。
+/// 计算某模块级 struct 的布局：返回 [has_ptr, size]（size 未知时返回 sc_usize_max()）。
 fn sc_struct_layout(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, ty_off: usize, ty_len:
     usize) -> [2]usize {
     var i: usize = 0;
@@ -5505,7 +5505,7 @@ fn sc_struct_layout(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, ty_off:
                     }
                     var total: usize = size;
                     if (unknown and has_ptr == 0) {
-                        total = usize_max();
+                        total = sc_usize_max();
                     }
                     return [2]usize{ has_ptr, total };
                 }
@@ -5513,7 +5513,7 @@ fn sc_struct_layout(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, ty_off:
         }
         i += 1;
     }
-    return [2]usize{ 0, usize_max() };
+    return [2]usize{ 0, sc_usize_max() };
 }
 
 fn sc_scan_error_payload_abi(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
@@ -5564,7 +5564,7 @@ fn sc_scan_error_payload_abi(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                                         if (lay[0] == 1) {
                                             sc_report("E0606", tm.line, tm.col);
                                             count += 1;
-                                        } else if (lay[1] != usize_max() and lay[1] > 8) {
+                                        } else if (lay[1] != sc_usize_max() and lay[1] > 8) {
                                             sc_report("E0606", tm.line, tm.col);
                                             count += 1;
                                         }
@@ -5858,10 +5858,10 @@ fn sc_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, go: *mu
         }
         i += 1;
     }
-    return [2]usize{ usize_max(), 0 };
+    return [2]usize{ sc_usize_max(), 0 };
 }
 
-/// 数 `<...>` 的顶层实参个数（`lt_idx` 指向 `<`）；返回个数，`>` 未闭合返回 usize_max()。
+/// 数 `<...>` 的顶层实参个数（`lt_idx` 指向 `<`）；返回个数，`>` 未闭合返回 sc_usize_max()。
 fn sc_count_type_args(toks: *mut selflex.Tok, n: usize, lt_idx: usize) -> usize {
     var d: usize = 0;
     var args: usize = 0;
@@ -5912,7 +5912,7 @@ fn sc_count_type_args(toks: *mut selflex.Tok, n: usize, lt_idx: usize) -> usize 
         }
         q += 1;
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 fn sc_scan_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> usize {
@@ -5952,7 +5952,7 @@ fn sc_scan_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                         let base = sc_tk(toks, ty);
                         let info = sc_generic_arity(toks, n, src_base, p_go, p_gl, p_ga, p_gb,
                             ng, base);
-                        if (info[0] != usize_max()) {
+                        if (info[0] != sc_usize_max()) {
                             // 是否带类型实参
                             var lt = ty + 1;
                             while (lt < n and sc_is_trivia(sc_tk(toks, lt).tag)) {
@@ -6025,7 +6025,7 @@ fn sc_scan_generic_arity(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
                         let base = sc_tk(toks, ty);
                         let info = sc_generic_arity(toks, n, src_base, p_go, p_gl, p_ga, p_gb,
                             ng, base);
-                        if (info[0] != usize_max() and info[0] > 0) {
+                        if (info[0] != sc_usize_max() and info[0] > 0) {
                             var nx = ty + 1;
                             while (nx < n and sc_is_trivia(sc_tk(toks, nx).tag)) {
                                 nx += 1;
@@ -6142,7 +6142,7 @@ fn sc_collect_impl_pairs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, io
             if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
                 let it = sc_tk(toks, k);
                 var m = k + 1;
-                var for_tok = usize_max();
+                var for_tok = sc_usize_max();
                 while (m < n and sc_tk(toks, m).tag != SC_T_l_brace) {
                     let tm = sc_tk(toks, m);
                     if (tm.tag == SC_T_kw_for) {
@@ -6150,7 +6150,7 @@ fn sc_collect_impl_pairs(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, io
                     }
                     m += 1;
                 }
-                if (for_tok != usize_max()) {
+                if (for_tok != sc_usize_max()) {
                     var ty = for_tok + 1;
                     while (ty < n and sc_is_trivia(sc_tk(toks, ty).tag)) {
                         ty += 1;
@@ -6623,7 +6623,7 @@ fn sc_scan_inference_failures(toks: *mut selflex.Tok, n: usize, src_base: *mut u
         let t = sc_tk(toks, i);
         if (t.tag == SC_T_ident) {
             // 该名字是否是泛型声明
-            var arity: usize = usize_max();
+            var arity: usize = sc_usize_max();
             var d: usize = 0;
             while (d < ng) {
                 if (*(p_gl + d) == t.len and blk_eq(src_base, *(p_go + d), t.off, t.len)) {
@@ -6632,7 +6632,7 @@ fn sc_scan_inference_failures(toks: *mut selflex.Tok, n: usize, src_base: *mut u
                 }
                 d += 1;
             }
-            if (arity != usize_max() and arity > 0) {
+            if (arity != sc_usize_max() and arity > 0) {
                 // 跳过声明位
                 var decl_site = false;
                 var pv = i;
@@ -7016,7 +7016,7 @@ fn sc_scan_capture_non_optional(toks: *mut selflex.Tok, n: usize, src_base: *mut
     return count;
 }
 
-/// 判断 `catch` 前是否紧跟一个调用（返回被调 ident 的 token 下标，usize_max 表示没有）。
+/// 判断 `catch` 前是否紧跟一个调用（返回被调 ident 的 token 下标，sc_usize_max 表示没有）。
 fn sc_callee_before_catch(toks: *mut selflex.Tok, n: usize, catch_idx: usize) -> usize {
     var q = catch_idx;
     // 1) 跳过 trivia，期待 `)`
@@ -7033,7 +7033,7 @@ fn sc_callee_before_catch(toks: *mut selflex.Tok, n: usize, catch_idx: usize) ->
         break;
     }
     if (not seen_rparen) {
-        return usize_max();
+        return sc_usize_max();
     }
     // 2) 反向匹配到 `(`，再取其前的 ident 作为被调名
     var depth: usize = 1;
@@ -7064,9 +7064,9 @@ fn sc_callee_before_catch(toks: *mut selflex.Tok, n: usize, catch_idx: usize) ->
         if (tq.tag == SC_T_ident) {
             return q;
         }
-        return usize_max();
+        return sc_usize_max();
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 /// E0602：`try { ... }` 块内部使用了 `catch`。
@@ -7091,7 +7091,7 @@ fn sc_scan_catch_in_try(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) -> 
                         d -= 1;
                     } else if (d == 1 and tm.tag == SC_T_kw_catch) {
                         let ci = sc_callee_before_catch(toks, n, m);
-                        if (ci != usize_max()) {
+                        if (ci != sc_usize_max()) {
                             let ct = sc_tk(toks, ci);
                             sc_report("E0602", ct.line, ct.col);
                             count += 1;
@@ -7114,7 +7114,7 @@ fn sc_scan_catch_swallow(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) ->
         let t = sc_tk(toks, i);
         if (t.tag == SC_T_kw_catch) {
             let ci = sc_callee_before_catch(toks, n, i);
-            if (ci == usize_max()) {
+            if (ci == sc_usize_max()) {
                 i += 1;
                 continue;
             }
@@ -7901,7 +7901,7 @@ fn sc_scan_comptime_builtins(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                     if (sc_name_is(src_base, bt, "fieldName")) {
                         // `@fieldName(T, N)`：N 越界
                         var idx = sc_second_int_arg(toks, n, src_base, a1);
-                        if (idx != usize_max()) {
+                        if (idx != sc_usize_max()) {
                             if (a1t.tag == SC_T_ident) {
                                 let ty = sc_name_at(src_base, a1t);
                                 var members_raw = @alloc(64 * 16) catch |e| {
@@ -7993,7 +7993,7 @@ fn sc_scan_comptime_builtins(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
     return count;
 }
 
-/// 若该实参之后紧跟 `, <整数> )`，返回整数；否则 usize_max。
+/// 若该实参之后紧跟 `, <整数> )`，返回整数；否则 sc_usize_max。
 fn sc_second_int_arg(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, first_arg: usize) -> usize {
     var q = first_arg;
     var d: usize = 0;
@@ -8003,7 +8003,7 @@ fn sc_second_int_arg(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, first_
             d += 1;
         } else if (tq.tag == SC_T_r_paren) {
             if (d == 0) {
-                return usize_max();
+                return sc_usize_max();
             }
             d -= 1;
         } else if (tq.tag == SC_T_comma and d == 0) {
@@ -8025,11 +8025,11 @@ fn sc_second_int_arg(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, first_
                 }
                 return val;
             }
-            return usize_max();
+            return sc_usize_max();
         }
         q += 1;
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 fn sc_type_is_enum(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, name: selflex.Tok) -> bool {
@@ -9090,7 +9090,7 @@ fn sc_scan_use_after_move2(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
                     if (is_lit) {
                         let my_scope = *(ps + k);
                         // 在同一作用域内找"移动点"与"其后使用"
-                        var moved: usize = usize_max();
+                        var moved: usize = sc_usize_max();
                         var j = k + 1;
                         while (j < n) {
                             if (*(ps + j) != my_scope) {
@@ -9124,14 +9124,14 @@ fn sc_scan_use_after_move2(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
                                     nx).tag == SC_T_l_bracket)) {
                                     is_use = true;
                                 }
-                                if (is_use and moved != usize_max() and j > moved) {
+                                if (is_use and moved != sc_usize_max() and j > moved) {
                                     sc_report("E0302", tj.line, tj.col);
                                     count += 1;
                                     break;
                                 }
-                                if (moved == usize_max() and prev_open and not prev_amp and nx <
-                                    n and (sc_tk(toks, nx).tag == SC_T_r_paren or sc_tk(toks, nx).
-                                    tag == SC_T_comma)) {
+                                if (moved == sc_usize_max() and prev_open and not prev_amp and
+                                    nx < n and (sc_tk(toks, nx).tag == SC_T_r_paren or sc_tk(toks,
+                                    nx).tag == SC_T_comma)) {
                                     moved = j;
                                 }
                             }
@@ -9479,7 +9479,7 @@ fn sc_scan_errorset_propagation(toks: *mut selflex.Tok, n: usize, src_base: *mut
             if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
                 let callee = sc_tk(toks, k);
                 // 所在函数声明的集合
-                var me: usize = usize_max();
+                var me: usize = sc_usize_max();
                 // 逐函数表匹配"该 fn 名 = 当前作用域函数名"不可行（作用域是序号），改为：
                 // 用 try 之前最近的 `fn` 名在表中查。
                 var j = i;
@@ -9505,10 +9505,10 @@ fn sc_scan_errorset_propagation(toks: *mut selflex.Tok, n: usize, src_base: *mut
                         break;
                     }
                 }
-                if (me != usize_max()) {
+                if (me != sc_usize_max()) {
                     // 被调函数的集合
                     var ci: usize = 0;
-                    var ce: usize = usize_max();
+                    var ce: usize = sc_usize_max();
                     while (ci < nf) {
                         if (*((&mut fl[0]) as *mut usize + ci) == callee.len and blk_eq(src_base,
                             *((&mut fo[0]) as *mut usize + ci), callee.off, callee.len)) {
@@ -9517,7 +9517,7 @@ fn sc_scan_errorset_propagation(toks: *mut selflex.Tok, n: usize, src_base: *mut
                         }
                         ci += 1;
                     }
-                    if (ce != usize_max()) {
+                    if (ce != sc_usize_max()) {
                         let a_off = *((&mut eo[0]) as *mut usize + ce);
                         let a_len = *((&mut el[0]) as *mut usize + ce);
                         let b_off = *((&mut eo[0]) as *mut usize + me);
@@ -9686,7 +9686,7 @@ fn sc_genk_collect(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, doff: *m
     return count;
 }
 
-/// 找 decl 名第一次出现的形参行下标；没有返回 usize_max()。
+/// 找 decl 名第一次出现的形参行下标；没有返回 sc_usize_max()。
 fn sc_genk_find(src_base: *mut u8, doff: *mut usize, dlen: *mut usize, nk: usize, off: usize,
     len: usize) -> usize {
     var d: usize = 0;
@@ -9696,7 +9696,7 @@ fn sc_genk_find(src_base: *mut u8, doff: *mut usize, dlen: *mut usize, nk: usize
         }
         d += 1;
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 /// 泛型**实参**首 token 的种类：1 = 值（整数字面量）；2 = 类型；0 = 未知（不判定）。
@@ -9775,7 +9775,7 @@ fn sc_scan_comptime_arg_kind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
             let k = sc_nn(toks, n, i + 1);
             var have_base = false;
             var bt = t;
-            var fe = usize_max();
+            var fe = sc_usize_max();
             var ty = i;
             if (k < n and sc_tk(toks, k).tag == SC_T_ident) {
                 let c = sc_nn(toks, n, k + 1);
@@ -9784,7 +9784,7 @@ fn sc_scan_comptime_arg_kind(toks: *mut selflex.Tok, n: usize, src_base: *mut u8
                     if (ty < n and sc_tk(toks, ty).tag == SC_T_ident) {
                         bt = sc_tk(toks, ty);
                         fe = sc_genk_find(src_base, pdo, pdl, nk, bt.off, bt.len);
-                        if (fe != usize_max()) {
+                        if (fe != sc_usize_max()) {
                             have_base = true;
                         }
                     }
@@ -10115,7 +10115,7 @@ fn sc_scan_bodies(toks: *mut selflex.Tok, n: usize) -> usize {
 // 所有表一律按 `n` 在**堆上**定尺，写入前判 cap；不得出现固定容量盲写。
 // ---------------------------------------------------------------------------
 
-/// 上一个非 trivia token 下标（没有则返回 usize_max()）。
+/// 上一个非 trivia token 下标（没有则返回 sc_usize_max()）。
 fn sc_pv(toks: *mut selflex.Tok, i: usize) -> usize {
     var p = i;
     while (p > 0) {
@@ -10124,13 +10124,13 @@ fn sc_pv(toks: *mut selflex.Tok, i: usize) -> usize {
             return p;
         }
     }
-    return usize_max();
+    return sc_usize_max();
 }
 
 /// `i` 所在块的右花括号下标（找不到返回 n）。
 fn sc_block_end_at(toks: *mut selflex.Tok, n: usize, i: usize) -> usize {
     var depth: usize = 0;
-    var open = usize_max();
+    var open = sc_usize_max();
     var p = i;
     while (p > 0) {
         p -= 1;
@@ -10147,7 +10147,7 @@ fn sc_block_end_at(toks: *mut selflex.Tok, n: usize, i: usize) -> usize {
             depth -= 1;
         }
     }
-    if (open == usize_max()) {
+    if (open == sc_usize_max()) {
         return n;
     }
     var d: usize = 0;
@@ -10262,7 +10262,7 @@ fn sc_scan_undefined_ident(toks: *mut selflex.Tok, n: usize, src_base: *mut u8) 
                 // 声明位（`fn/let/var/const/struct/class/enum/interface NAME`）与字段名（`x.NAME`）
                 var prev_ok = true;
                 let p = sc_pv(toks, i);
-                if (p != usize_max()) {
+                if (p != sc_usize_max()) {
                     let pt = sc_tk(toks, p);
                     if (pt.tag == SC_T_dot or pt.tag == SC_T_kw_fn or pt.tag == SC_T_kw_let or
                         pt.tag == SC_T_kw_var or pt.tag == SC_T_kw_const or pt.tag == SC_T_kw_struct
@@ -10368,7 +10368,7 @@ fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
             continue;
         }
         // 找 `=`
-        var eq = usize_max();
+        var eq = sc_usize_max();
         var guard: usize = 0;
         var q = k + 1;
         while (q < n and guard < 32) {
@@ -10383,7 +10383,7 @@ fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
             }
             q += 1;
         }
-        if (eq == usize_max()) {
+        if (eq == sc_usize_max()) {
             i += 1;
             continue;
         }
@@ -10418,7 +10418,7 @@ fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
             // 方法调用（`recv.mk()`）不判定：接收者类型需要推断
             let pv = sc_pv(toks, v);
             var is_method = false;
-            if (pv != usize_max() and sc_tk(toks, pv).tag == SC_T_dot) {
+            if (pv != sc_usize_max() and sc_tk(toks, pv).tag == SC_T_dot) {
                 is_method = true;
             }
             if (not is_method and sc_generic_fn_param_unused(toks, n, src_base, vt) == 1) {
@@ -10452,14 +10452,14 @@ fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
             let pv = sc_pv(toks, j);
             var prev_dot = false;
             var prev_if_paren = false;
-            if (pv != usize_max()) {
+            if (pv != sc_usize_max()) {
                 let pt = sc_tk(toks, pv);
                 if (pt.tag == SC_T_dot) {
                     prev_dot = true;
                 }
                 if (pt.tag == SC_T_l_paren) {
                     let pp = sc_pv(toks, pv);
-                    if (pp != usize_max() and sc_tk(toks, pp).tag == SC_T_kw_if) {
+                    if (pp != sc_usize_max() and sc_tk(toks, pp).tag == SC_T_kw_if) {
                         prev_if_paren = true;
                     }
                 }
@@ -10499,7 +10499,7 @@ fn sc_scan_unknown_var_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u8)
 /// 包围 `at` 的函数声明的返回类型名（`-> NAME`）；不是单个 ident 时返回空串。
 fn sc_enclosing_ret_name(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at: usize) -> str {
     var i = at;
-    var decl = usize_max();
+    var decl = sc_usize_max();
     while (i > 0) {
         i -= 1;
         if (sc_tk(toks, i).tag == SC_T_kw_fn) {
@@ -10507,7 +10507,7 @@ fn sc_enclosing_ret_name(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, at
             break;
         }
     }
-    if (decl == usize_max()) {
+    if (decl == sc_usize_max()) {
         return "";
     }
     var k = decl + 1;
@@ -10564,7 +10564,7 @@ fn sc_scan_degraded_bool_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u
         }
         let name_tok = sc_tk(toks, k);
         // `=` 的位置
-        var eq = usize_max();
+        var eq = sc_usize_max();
         var guard: usize = 0;
         var q = k + 1;
         while (q < n and guard < 32) {
@@ -10578,12 +10578,12 @@ fn sc_scan_degraded_bool_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u
             }
             q += 1;
         }
-        if (eq == usize_max()) {
+        if (eq == sc_usize_max()) {
             i += 1;
             continue;
         }
         // 初始化式范围：`=` 之后到本语句的 `;`
-        var stop = usize_max();
+        var stop = sc_usize_max();
         var q2 = eq + 1;
         while (q2 < n) {
             if (sc_tk(toks, q2).tag == SC_T_semicolon) {
@@ -10592,7 +10592,7 @@ fn sc_scan_degraded_bool_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u
             }
             q2 += 1;
         }
-        if (stop == usize_max()) {
+        if (stop == sc_usize_max()) {
             i += 1;
             continue;
         }
@@ -10605,7 +10605,7 @@ fn sc_scan_degraded_bool_uses(toks: *mut selflex.Tok, n: usize, src_base: *mut u
                 let nx = sc_nn(toks, n, q3 + 1);
                 let pv = sc_pv(toks, q3);
                 var prev_dot = false;
-                if (pv != usize_max() and sc_tk(toks, pv).tag == SC_T_dot) {
+                if (pv != sc_usize_max() and sc_tk(toks, pv).tag == SC_T_dot) {
                     prev_dot = true;
                 }
                 if (not prev_dot and nx < stop and sc_is_arith(sc_tk(toks, nx).tag)) {
@@ -10669,7 +10669,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
         d0 += 1;
     }
     // 找 `fn NAME<...>` 声明
-    var decl = usize_max();
+    var decl = sc_usize_max();
     var i: usize = 0;
     while (i < n) {
         let t = sc_tk(toks, i);
@@ -10683,7 +10683,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
         }
         i += 1;
     }
-    if (decl == usize_max()) {
+    if (decl == sc_usize_max()) {
         return 0;
     }
     let k1 = sc_nn(toks, n, decl + 1);
@@ -10720,7 +10720,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
             let nx = sc_nn(toks, n, q + 1);
             var is_constraint = false;
             let pv = sc_pv(toks, q);
-            if (pv != usize_max() and sc_tk(toks, pv).tag == SC_T_colon) {
+            if (pv != sc_usize_max() and sc_tk(toks, pv).tag == SC_T_colon) {
                 is_constraint = true;
             }
             var is_type = false;
@@ -10750,7 +10750,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
     let po = po_raw as *mut usize;
     let pl = pl_raw as *mut usize;
     var npar: usize = 0;
-    var open = usize_max();
+    var open = sc_usize_max();
     var pc = lt;
     while (pc < n) {
         if (sc_tk(toks, pc).tag == SC_T_l_paren) {
@@ -10762,7 +10762,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
         }
         pc += 1;
     }
-    if (open == usize_max()) {
+    if (open == sc_usize_max()) {
         @free(pl_raw, cap * 8);
         @free(po_raw, cap * 8);
         @free(tpl_raw, cap * 8);
@@ -10770,7 +10770,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
         return 0;
     }
     var pd: usize = 0;
-    var close = usize_max();
+    var close = sc_usize_max();
     var r = open;
     while (r < n) {
         let tr = sc_tk(toks, r);
@@ -10785,7 +10785,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
         }
         r += 1;
     }
-    if (close == usize_max()) {
+    if (close == sc_usize_max()) {
         @free(pl_raw, cap * 8);
         @free(po_raw, cap * 8);
         @free(tpl_raw, cap * 8);
@@ -10839,7 +10839,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
     var count: usize = 0;
     if (npar > 0) {
         // 函数体范围
-        var bstart = usize_max();
+        var bstart = sc_usize_max();
         var bb = close + 1;
         while (bb < n) {
             if (sc_tk(toks, bb).tag == SC_T_l_brace) {
@@ -10851,7 +10851,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
             }
             bb += 1;
         }
-        if (bstart != usize_max()) {
+        if (bstart != sc_usize_max()) {
             let bend = sc_block_end_at(toks, n, bstart);
             var bd: usize = 0;
             var j = bstart;
@@ -10867,7 +10867,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
                     tag == SC_T_lt_eq) {
                     let lp = sc_pv(toks, j);
                     let rp = sc_nn(toks, n, j + 1);
-                    if (lp != usize_max() and rp < bend) {
+                    if (lp != sc_usize_max() and rp < bend) {
                         let tl = sc_tk(toks, lp);
                         let tr2 = sc_tk(toks, rp);
                         // 任一侧是「声明类型为该类型形参」的形参即视为涉及该类型
@@ -10889,7 +10889,7 @@ fn sc_cmp_body(toks: *mut selflex.Tok, ft: selflex.Tok, n: usize, src_base: *mut
                         var is_args = false;
                         if (tj.tag == SC_T_gt) {
                             let lpp = sc_pv(toks, lp);
-                            if (lpp != usize_max() and sc_tk(toks, lpp).tag == SC_T_lt) {
+                            if (lpp != sc_usize_max() and sc_tk(toks, lpp).tag == SC_T_lt) {
                                 is_args = true;
                             }
                         }
@@ -10958,7 +10958,7 @@ fn sc_unbound_binding(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, open:
     }
     // 括号范围
     var d: usize = 0;
-    var close = usize_max();
+    var close = sc_usize_max();
     var q = open;
     while (q < n) {
         let tq = sc_tk(toks, q);
@@ -10973,7 +10973,7 @@ fn sc_unbound_binding(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, open:
         }
         q += 1;
     }
-    if (close == usize_max()) {
+    if (close == sc_usize_max()) {
         return 0;
     }
     // 括号内必须恰好一个 ident
@@ -11034,7 +11034,7 @@ fn sc_unbound_binding(toks: *mut selflex.Tok, n: usize, src_base: *mut u8, open:
                 name_len)) {
                 var ok = true;
                 let pv = sc_pv(toks, j);
-                if (pv != usize_max()) {
+                if (pv != sc_usize_max()) {
                     let pt = sc_tk(toks, pv);
                     if (pt.tag == SC_T_dot or pt.tag == SC_T_kw_let or pt.tag == SC_T_kw_var or
                         pt.tag == SC_T_kw_fn) {

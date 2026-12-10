@@ -6094,14 +6094,14 @@ const K_ORELSE: usize = 21;
 const K_UNW: usize = 22;
 const K_BUILTIN: usize = 23;
 const K_IF: usize = 24;
-const K_MATCH: usize = 25;
+const SP_K_MATCH: usize = 25;
 const K_CT: usize = 26;
 const K_BLK: usize = 27;
 const K_UNS: usize = 28;
 const K_SCP: usize = 29;
 const K_TRYBLK: usize = 30;
 
-const MAX_NODES: usize = 65536;
+const SP_MAX_NODES: usize = 65536;
 const MAX_KIDS: usize = 65536;
 
 struct Node {
@@ -6114,16 +6114,16 @@ struct Node {
     n: usize
 }
 
-struct Arena {
+struct SP_Arena {
     nodes: *mut Node
     nn: usize
     kids: *mut usize
     nk: usize
 }
 
-fn node_new(a: *mut Arena, kind: usize) -> usize {
+fn node_new(a: *mut SP_Arena, kind: usize) -> usize {
     let idx = (*a).nn;
-    if (idx < MAX_NODES) {
+    if (idx < SP_MAX_NODES) {
         *(((*a).nodes + idx)) = Node {
             kind: kind,
             p0: 0,
@@ -6138,20 +6138,20 @@ fn node_new(a: *mut Arena, kind: usize) -> usize {
     return idx;
 }
 
-fn node_get(a: *mut Arena, idx: usize) -> Node {
-    if (idx >= (*a).nn or idx >= MAX_NODES) {
+fn node_get(a: *mut SP_Arena, idx: usize) -> Node {
+    if (idx >= (*a).nn or idx >= SP_MAX_NODES) {
         return Node { kind: 0, p0: 0, p1: 0, p2: 0, off: 0, len: 0, n: 0 };
     }
     return *(((*a).nodes + idx));
 }
 
-fn node_set(a: *mut Arena, idx: usize, nd: Node) -> void {
-    if (idx < MAX_NODES) {
+fn node_set(a: *mut SP_Arena, idx: usize, nd: Node) -> void {
+    if (idx < SP_MAX_NODES) {
         *(((*a).nodes + idx)) = nd;
     }
 }
 
-fn kid_push(a: *mut Arena, v: usize) -> usize {
+fn kid_push(a: *mut SP_Arena, v: usize) -> usize {
     let i = (*a).nk;
     if (i < MAX_KIDS) {
         *(((*a).kids + i)) = v;
@@ -6391,7 +6391,7 @@ fn skip_balanced(p: *mut P) -> void {
 }
 
 /// 表达式：precedence climbing。
-fn parse_expr(p: *mut P, a: *mut Arena, min_prec: i32) -> usize {
+fn parse_expr(p: *mut P, a: *mut SP_Arena, min_prec: i32) -> usize {
     var left = parse_unary(p, a);
     while (true) {
         skip_inline(p);
@@ -6463,7 +6463,7 @@ fn parse_expr(p: *mut P, a: *mut Arena, min_prec: i32) -> usize {
     return left;
 }
 
-fn parse_unary(p: *mut P, a: *mut Arena) -> usize {
+fn parse_unary(p: *mut P, a: *mut SP_Arena) -> usize {
     skip_inline(p);
     let t = tag_at(p, 0);
     var opid: usize = 0;
@@ -6561,7 +6561,7 @@ fn angle_then_call(p: *mut P) -> bool {
 ///
 /// 与参考实现 `compiler/src/parser.zig::parseQualifiedStructInit` 一致：它只吃掉
 /// `IDENT . IDENT` 这一段点链，再要求 `{` / `<...>` + `{`；`a.b.c { }` 仍按字段访问处理。
-fn is_qual_type(a: *mut Arena, idx: usize) -> bool {
+fn is_qual_type(a: *mut SP_Arena, idx: usize) -> bool {
     if (idx >= (*a).nn) {
         return false;
     }
@@ -6577,7 +6577,7 @@ fn is_qual_type(a: *mut Arena, idx: usize) -> bool {
 
 /// 类型路径在源码中的起始 offset：`T` 取自身；`alias.T` 取**最左**的 `alias`，
 /// 这样 `st(...)` dump 出来是 `st(alias.T,n)`（参考实现拼的是 `"{s}.{s}"`）。
-fn qual_type_off(a: *mut Arena, idx: usize) -> usize {
+fn qual_type_off(a: *mut SP_Arena, idx: usize) -> usize {
     let nd = node_get(a, idx);
     if (nd.kind == K_FL and nd.p0 < (*a).nn) {
         return node_get(a, nd.p0).off;
@@ -6585,7 +6585,7 @@ fn qual_type_off(a: *mut Arena, idx: usize) -> usize {
     return nd.off;
 }
 
-fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
+fn parse_postfix(p: *mut P, a: *mut SP_Arena) -> usize {
     var cur = parse_primary(p, a);
     // 结构体初始化：`Type{ field: expr, ... }` / `alias.Type{ ... }`
     // （`Type` 刚解析为 K_ID，或 `alias.Type` 解析成 `K_FL(id(alias),Type)`）
@@ -6792,7 +6792,7 @@ fn parse_postfix(p: *mut P, a: *mut Arena) -> usize {
                 // `xs[..]`
                 is_slice = true;
             }
-            if (startn > 0 and endn == 0 and startn - 1 < MAX_NODES and not is_slice) {
+            if (startn > 0 and endn == 0 and startn - 1 < SP_MAX_NODES and not is_slice) {
                 let idx = node_new(a, K_IX);
                 var nd = node_get(a, idx);
                 nd.p0 = cur;
@@ -6830,7 +6830,7 @@ fn builtin_takes_type(name: str) -> bool {
     return false;
 }
 
-fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
+fn parse_primary(p: *mut P, a: *mut SP_Arena) -> usize {
     skip_inline(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("int_lit")) {
@@ -7150,7 +7150,7 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
                 (*p).i += 1;
             }
         }
-        let idx = node_new(a, K_MATCH);
+        let idx = node_new(a, SP_K_MATCH);
         var nd = node_get(a, idx);
         nd.n = arms;
         node_set(a, idx, nd);
@@ -7166,11 +7166,11 @@ fn parse_primary(p: *mut P, a: *mut Arena) -> usize {
 }
 
 // 打印节点（深度受限，避免节点环导致栈溢出）
-fn print_node(p: *mut P, a: *mut Arena, idx: usize) -> void {
+fn print_node(p: *mut P, a: *mut SP_Arena, idx: usize) -> void {
     print_node_d(p, a, idx, 0);
 }
 
-fn print_node_d(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void {
+fn print_node_d(p: *mut P, a: *mut SP_Arena, idx: usize, depth: usize) -> void {
     if (depth > 200) {
         pr("...");
         return;
@@ -7178,8 +7178,8 @@ fn print_node_d(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void {
     print_node_inner(p, a, idx, depth);
 }
 
-fn print_node_inner(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void {
-    if (idx >= MAX_NODES) {
+fn print_node_inner(p: *mut P, a: *mut SP_Arena, idx: usize, depth: usize) -> void {
+    if (idx >= SP_MAX_NODES) {
         pr("null");
         return;
     }
@@ -7401,7 +7401,7 @@ fn print_node_inner(p: *mut P, a: *mut Arena, idx: usize, depth: usize) -> void 
         pr(")");
         return;
     }
-    if (nd.kind == K_MATCH) {
+    if (nd.kind == SP_K_MATCH) {
         pr("match(");
         pr_num(nd.n);
         pr(")");
@@ -7491,7 +7491,7 @@ fn assign_op_label(t: usize) -> str {
 }
 
 /// 解析 `if`（含 else if / else 链），返回 K_IF 节点（已消费整个结构）。
-fn parse_if_node(p: *mut P, a: *mut Arena) -> usize {
+fn parse_if_node(p: *mut P, a: *mut SP_Arena) -> usize {
     (*p).i += 1; // kw_if
     var branches: usize = 0;
     var has_else: usize = 0;
@@ -7540,8 +7540,8 @@ fn parse_if_node(p: *mut P, a: *mut Arena) -> usize {
     return idx;
 }
 
-/// 解析 `match`，返回 K_MATCH 节点（arms 数按 `=>` 计）。
-fn parse_match_node(p: *mut P, a: *mut Arena) -> usize {
+/// 解析 `match`，返回 SP_K_MATCH 节点（arms 数按 `=>` 计）。
+fn parse_match_node(p: *mut P, a: *mut SP_Arena) -> usize {
     (*p).i += 1; // kw_match
     var arms: usize = 0;
     skip_trivia(p);
@@ -7578,14 +7578,14 @@ fn parse_match_node(p: *mut P, a: *mut Arena) -> usize {
             (*p).i += 1;
         }
     }
-    let idx = node_new(a, K_MATCH);
+    let idx = node_new(a, SP_K_MATCH);
     var nd = node_get(a, idx);
     nd.n = arms;
     node_set(a, idx, nd);
     return idx;
 }
 
-fn dump_stmt2(p: *mut P, a: *mut Arena) -> void {
+fn dump_stmt2(p: *mut P, a: *mut SP_Arena) -> void {
     skip_trivia(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var")) {
@@ -7821,12 +7821,12 @@ pub fn dump_bodies(alloc_size: usize, src: str, path: str) -> i32 {
         return -1;
     };
     var toks: *mut selflex.Tok = toks_raw as *mut selflex.Tok;
-    var nodes_raw = @alloc(MAX_NODES * 64) catch |e| {
+    var nodes_raw = @alloc(SP_MAX_NODES * 64) catch |e| {
         @free(toks_raw, alloc_size * 32);
         return -1;
     };
     var kids_raw = @alloc(MAX_KIDS * 8) catch |e| {
-        @free(nodes_raw, MAX_NODES * 64);
+        @free(nodes_raw, SP_MAX_NODES * 64);
         @free(toks_raw, alloc_size * 32);
         return -1;
     };
@@ -7841,7 +7841,7 @@ pub fn dump_bodies(alloc_size: usize, src: str, path: str) -> i32 {
         no_lit: false,
         nl: false
     };
-    var a = Arena {
+    var a = SP_Arena {
         nodes: nodes_raw as *mut Node,
         nn: 0,
         kids: kids_raw as *mut usize,
@@ -7875,12 +7875,12 @@ pub fn dump_bodies(alloc_size: usize, src: str, path: str) -> i32 {
         skip_item(&mut p);
     }
     @free(kids_raw, MAX_KIDS * 8);
-    @free(nodes_raw, MAX_NODES * 64);
+    @free(nodes_raw, SP_MAX_NODES * 64);
     @free(toks_raw, alloc_size * 32);
     return 0 - (errs as i32);
 }
 
-fn dump_fn2(p: *mut P, a: *mut Arena) -> void {
+fn dump_fn2(p: *mut P, a: *mut SP_Arena) -> void {
     (*p).i += 1; // kw_fn
     var name: str = "";
     if (is_tok(p, "ident")) {
@@ -8140,7 +8140,7 @@ fn skip_type(p: *mut P) -> void {
 //   且**只有一条排版规则**：嵌套深度 <= 2 的值写成一行（空容器与标量深度为 0）；
 //   5. 字符串纯 ASCII：`"`/`\` 转义、0x20..0x7E 原样、其余每字节 `\u00XX`。
 //
-// 数据结构：与 B3 的 `Node/Arena` 同形的**值表**（`JNode` + 兄弟链表），
+// 数据结构：与 B3 的 `Node/SP_Arena` 同形的**值表**（`JNode` + 兄弟链表），
 // 因为"排成一行的判据"要先知道整棵子树的深度 —— 直接流式打印做不到，必须先建树。
 
 const J_OBJ: usize = 1;
@@ -8170,7 +8170,7 @@ struct JNode {
 }
 
 /// 值表 + 拼接名字（`dyn X`、`a.b.c`、解码后的字符串字面量）用的字节缓冲。
-struct JArena {
+struct JSP_Arena {
     nodes: *mut JNode
     nn: usize
     /// 值表容量（槽数，含 0 号哨兵）。按源文件大小定，见 `json_build`。
@@ -8183,7 +8183,7 @@ struct JArena {
     wb: bool
 }
 
-fn jnew(a: *mut JArena, kind: usize) -> usize {
+fn jnew(a: *mut JSP_Arena, kind: usize) -> usize {
     let idx = (*a).nn;
     if (idx >= (*a).cap) {
         return 0;
@@ -8200,20 +8200,20 @@ fn jnew(a: *mut JArena, kind: usize) -> usize {
     return idx;
 }
 
-fn jget(a: *mut JArena, idx: usize) -> JNode {
+fn jget(a: *mut JSP_Arena, idx: usize) -> JNode {
     if (idx == 0 or idx >= (*a).nn) {
         return JNode { kind: J_NULL, head: 0, last: 0, next: 0, ival: 0, s: "" };
     }
     return *(((*a).nodes + idx));
 }
 
-fn jset(a: *mut JArena, idx: usize, nd: JNode) -> void {
+fn jset(a: *mut JSP_Arena, idx: usize, nd: JNode) -> void {
     if (idx != 0 and idx < (*a).cap) {
         *(((*a).nodes + idx)) = nd;
     }
 }
 
-fn jstr(a: *mut JArena, s: str) -> usize {
+fn jstr(a: *mut JSP_Arena, s: str) -> usize {
     let idx = jnew(a, J_STR);
     var nd = jget(a, idx);
     nd.s = s;
@@ -8221,7 +8221,7 @@ fn jstr(a: *mut JArena, s: str) -> usize {
     return idx;
 }
 
-fn jint(a: *mut JArena, v: usize) -> usize {
+fn jint(a: *mut JSP_Arena, v: usize) -> usize {
     let idx = jnew(a, J_INT);
     var nd = jget(a, idx);
     nd.ival = v;
@@ -8230,7 +8230,7 @@ fn jint(a: *mut JArena, v: usize) -> usize {
 }
 
 /// 负数（打印成 `-<十进制>`；`ival` 存绝对值）。
-fn jint_neg(a: *mut JArena, v: usize) -> usize {
+fn jint_neg(a: *mut JSP_Arena, v: usize) -> usize {
     let idx = jnew(a, J_INTN);
     var nd = jget(a, idx);
     nd.ival = v;
@@ -8238,7 +8238,7 @@ fn jint_neg(a: *mut JArena, v: usize) -> usize {
     return idx;
 }
 
-fn jbool(a: *mut JArena, v: bool) -> usize {
+fn jbool(a: *mut JSP_Arena, v: bool) -> usize {
     let idx = jnew(a, J_BOOL);
     var nd = jget(a, idx);
     if (v) {
@@ -8248,19 +8248,19 @@ fn jbool(a: *mut JArena, v: bool) -> usize {
     return idx;
 }
 
-fn jnull(a: *mut JArena) -> usize {
+fn jnull(a: *mut JSP_Arena) -> usize {
     return jnew(a, J_NULL);
 }
 
-fn jarr_new(a: *mut JArena) -> usize {
+fn jarr_new(a: *mut JSP_Arena) -> usize {
     return jnew(a, J_ARR);
 }
 
-fn jobj_new(a: *mut JArena) -> usize {
+fn jobj_new(a: *mut JSP_Arena) -> usize {
     return jnew(a, J_OBJ);
 }
 
-fn jarr_add(a: *mut JArena, arr: usize, v: usize) -> void {
+fn jarr_add(a: *mut JSP_Arena, arr: usize, v: usize) -> void {
     if (arr == 0 or v == 0) {
         return;
     }
@@ -8279,7 +8279,7 @@ fn jarr_add(a: *mut JArena, arr: usize, v: usize) -> void {
 }
 
 /// 追加一个对象成员（键序 = 调用次序）。
-fn jadd_kv(a: *mut JArena, o: usize, key: str, val: usize) -> void {
+fn jadd_kv(a: *mut JSP_Arena, o: usize, key: str, val: usize) -> void {
     if (o == 0 or val == 0) {
         return;
     }
@@ -8291,7 +8291,7 @@ fn jadd_kv(a: *mut JArena, o: usize, key: str, val: usize) -> void {
     jarr_add(a, o, m);
 }
 
-fn jd_vis(a: *mut JArena, is_pub: bool) -> usize {
+fn jd_vis(a: *mut JSP_Arena, is_pub: bool) -> usize {
     if (is_pub) {
         return jstr(a, "pub");
     }
@@ -8300,18 +8300,18 @@ fn jd_vis(a: *mut JArena, is_pub: bool) -> usize {
 
 // ---- 拼接名字 ------------------------------------------------------------
 
-fn jbuf_push(a: *mut JArena, b: u8) -> void {
+fn jbuf_push(a: *mut JSP_Arena, b: u8) -> void {
     if ((*a).nb < (*a).capb) {
         *(((*a).buf + (*a).nb)) = b;
         (*a).nb += 1;
     }
 }
 
-fn jbuf_take(a: *mut JArena, start: usize) -> str {
+fn jbuf_take(a: *mut JSP_Arena, start: usize) -> str {
     return selflex.substr_ptr((*a).buf, start, (*a).nb);
 }
 
-fn jbuf_push_str(a: *mut JArena, s: str) -> void {
+fn jbuf_push_str(a: *mut JSP_Arena, s: str) -> void {
     var k: usize = 0;
     while (k < @len(s)) {
         jbuf_push(a, s[k]);
@@ -8366,7 +8366,7 @@ fn jd_uint_text(s: str) -> usize {
 // 类型 -> JSON（`ast.TypeRef` 的全部 tag；键序见文件头）
 // ---------------------------------------------------------------------------
 
-fn jd_named(a: *mut JArena, name: str, is_shared: bool, args: usize) -> usize {
+fn jd_named(a: *mut JSP_Arena, name: str, is_shared: bool, args: usize) -> usize {
     let o = jobj_new(a);
     jadd_kv(a, o, "t", jstr(a, "named"));
     jadd_kv(a, o, "name", jstr(a, name));
@@ -8375,7 +8375,7 @@ fn jd_named(a: *mut JArena, name: str, is_shared: bool, args: usize) -> usize {
     return o;
 }
 
-fn jd_unary_type(a: *mut JArena, tag: str, key: str, child: usize) -> usize {
+fn jd_unary_type(a: *mut JSP_Arena, tag: str, key: str, child: usize) -> usize {
     let o = jobj_new(a);
     jadd_kv(a, o, "t", jstr(a, tag));
     jadd_kv(a, o, key, child);
@@ -8384,7 +8384,7 @@ fn jd_unary_type(a: *mut JArena, tag: str, key: str, child: usize) -> usize {
 
 /// `shared Foo` 已经把 child 建好了：只把它的 `shared` 改成 true（参考实现同样
 /// 只对 `.named` 生效，其它形态原样返回）。
-fn jd_mark_shared(a: *mut JArena, o: usize) -> void {
+fn jd_mark_shared(a: *mut JSP_Arena, o: usize) -> void {
     let nd = jget(a, o);
     if (nd.kind != J_OBJ) {
         return;
@@ -8403,7 +8403,7 @@ fn jd_mark_shared(a: *mut JArena, o: usize) -> void {
 }
 
 /// `<type args>`：`<i32, 4>`（整数字面量是 `int_lit` 值参数）。
-fn jd_type_args(p: *mut P, a: *mut JArena) -> usize {
+fn jd_type_args(p: *mut P, a: *mut JSP_Arena) -> usize {
     let arr = jarr_new(a);
     if (not is_tok(p, "lt")) {
         return arr;
@@ -8449,7 +8449,7 @@ fn jd_type_args(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// `a.b.c`（模块限定名）——拼进 arena 缓冲，返回 `J_STR`。
-fn jd_dotted(p: *mut P, a: *mut JArena) -> usize {
+fn jd_dotted(p: *mut P, a: *mut JSP_Arena) -> usize {
     let start = (*a).nb;
     var guard: usize = 0;
     while (not is_eof(p) and guard < 4096) {
@@ -8472,7 +8472,7 @@ fn jd_dotted(p: *mut P, a: *mut JArena) -> usize {
 
 /// 类型：`ast.TypeRef` 的 15 个 tag。类型出现在"换行是 trivia"的位置
 /// （参数表/字段/泛型实参），所以这里跳过**换行**——参考实现的 `nl_trivia` 同样如此。
-fn jd_type(p: *mut P, a: *mut JArena) -> usize {
+fn jd_type(p: *mut P, a: *mut JSP_Arena) -> usize {
     skip_trivia(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("l_bracket")) {
@@ -8675,7 +8675,7 @@ fn jd_type(p: *mut P, a: *mut JArena) -> usize {
 // 泛型参数表 / 形参表 / 函数声明
 // ---------------------------------------------------------------------------
 
-fn jd_generics(p: *mut P, a: *mut JArena) -> usize {
+fn jd_generics(p: *mut P, a: *mut JSP_Arena) -> usize {
     let arr = jarr_new(a);
     if (not is_tok(p, "lt")) {
         return arr;
@@ -8739,7 +8739,7 @@ fn jd_generics(p: *mut P, a: *mut JArena) -> usize {
     return arr;
 }
 
-fn jd_params(p: *mut P, a: *mut JArena) -> usize {
+fn jd_params(p: *mut P, a: *mut JSP_Arena) -> usize {
     let arr = jarr_new(a);
     if (not is_tok(p, "l_paren")) {
         return arr;
@@ -8799,7 +8799,7 @@ fn jd_params(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// 当前 token 是 `kw_fn`。函数体（`{...}`）直接跳过：`body` 不在声明级切片里。
-fn jd_fn(p: *mut P, a: *mut JArena, is_pub: bool, is_extern: bool, attrs: usize) -> usize {
+fn jd_fn(p: *mut P, a: *mut JSP_Arena, is_pub: bool, is_extern: bool, attrs: usize) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var name: str = "";
@@ -8846,7 +8846,7 @@ fn jd_fn(p: *mut P, a: *mut JArena, is_pub: bool, is_extern: bool, attrs: usize)
 // ---------------------------------------------------------------------------
 
 /// `{ method* }`（interface / impl）——方法体内含函数体，交给 `jd_fn` 跳过。
-fn jd_method_block(p: *mut P, a: *mut JArena, force_pub: bool) -> usize {
+fn jd_method_block(p: *mut P, a: *mut JSP_Arena, force_pub: bool) -> usize {
     let methods = jarr_new(a);
     if (not is_tok(p, "l_brace")) {
         return methods;
@@ -8879,7 +8879,7 @@ fn jd_method_block(p: *mut P, a: *mut JArena, force_pub: bool) -> usize {
     return methods;
 }
 
-fn jd_struct(p: *mut P, a: *mut JArena, is_pub: bool, is_shared: bool) -> usize {
+fn jd_struct(p: *mut P, a: *mut JSP_Arena, is_pub: bool, is_shared: bool) -> usize {
     let kind_id = tag_at(p, 0);
     var kind_name = "struct";
     if (kind_id == selflex.tag_id("kw_class")) {
@@ -8949,7 +8949,7 @@ fn jd_struct(p: *mut P, a: *mut JArena, is_pub: bool, is_shared: bool) -> usize 
     return o;
 }
 
-fn jd_enum(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+fn jd_enum(p: *mut P, a: *mut JSP_Arena, is_pub: bool) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var name: str = "";
@@ -9004,7 +9004,7 @@ fn jd_enum(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
     return o;
 }
 
-fn jd_interface(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+fn jd_interface(p: *mut P, a: *mut JSP_Arena, is_pub: bool) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var name: str = "";
@@ -9025,7 +9025,7 @@ fn jd_interface(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
     return o;
 }
 
-fn jd_impl(p: *mut P, a: *mut JArena) -> usize {
+fn jd_impl(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var iface: str = "";
@@ -9093,7 +9093,7 @@ fn jd_skip_value(p: *mut P) -> void {
     }
 }
 
-fn jd_const(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+fn jd_const(p: *mut P, a: *mut JSP_Arena, is_pub: bool) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var name: str = "";
@@ -9138,7 +9138,7 @@ fn jd_is_errset_head(p: *mut P) -> bool {
     return at_k(p, n, "l_brace");
 }
 
-fn jd_errset(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
+fn jd_errset(p: *mut P, a: *mut JSP_Arena, is_pub: bool) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     var name: str = "";
@@ -9187,7 +9187,7 @@ fn jd_errset(p: *mut P, a: *mut JArena, is_pub: bool) -> usize {
 }
 
 /// `#[test]` -> `["test"]`（属性参数一律忽略，与参考实现一致）。
-fn jd_attrs(p: *mut P, a: *mut JArena) -> usize {
+fn jd_attrs(p: *mut P, a: *mut JSP_Arena) -> usize {
     let arr = jarr_new(a);
     while (not is_eof(p)) {
         skip_trivia(p);
@@ -9277,7 +9277,7 @@ fn jd_indent(depth: usize) -> void {
 }
 
 /// 深度是否超过 `limit`（空容器与标量都是 0，容器是 1 + 最深成员）。
-fn jd_deeper(a: *mut JArena, idx: usize, limit: usize) -> bool {
+fn jd_deeper(a: *mut JSP_Arena, idx: usize, limit: usize) -> bool {
     let nd = jget(a, idx);
     if (nd.kind != J_OBJ and nd.kind != J_ARR) {
         return false;
@@ -9303,11 +9303,11 @@ fn jd_deeper(a: *mut JArena, idx: usize, limit: usize) -> bool {
     return false;
 }
 
-fn jd_flat(a: *mut JArena, idx: usize) -> bool {
+fn jd_flat(a: *mut JSP_Arena, idx: usize) -> bool {
     return not jd_deeper(a, idx, 2);
 }
 
-fn jd_print(a: *mut JArena, idx: usize, depth: usize) -> void {
+fn jd_print(a: *mut JSP_Arena, idx: usize, depth: usize) -> void {
     let nd = jget(a, idx);
     if (nd.kind == J_STR) {
         jd_print_str(nd.s);
@@ -9466,7 +9466,7 @@ fn jb_hex(c: u8) -> i32 {
 }
 
 /// UTF-8 编码一个码点（与 `std.unicode.utf8Encode` 一致；非法码点一个字节都不写）。
-fn jb_utf8_push(a: *mut JArena, cp: usize) -> void {
+fn jb_utf8_push(a: *mut JSP_Arena, cp: usize) -> void {
     if (cp > 1114111) {
         return;
     }
@@ -9497,7 +9497,7 @@ fn jb_utf8_push(a: *mut JArena, cp: usize) -> void {
 /// 字符串字面量（raw 含两侧引号）解码成字节，追加进 arena 缓冲后返回 `str`。
 /// 与 `lexer.decodeStringLiteral` 逐条一致：`\n \t \r \\ " ' 0` 各一字节，
 /// `\xNN` 一字节，`\u{CP}` 按 UTF-8 编码，未知转义丢掉反斜杠后按普通字节重扫。
-fn jb_decode_str(a: *mut JArena, raw: str) -> str {
+fn jb_decode_str(a: *mut JSP_Arena, raw: str) -> str {
     let start = (*a).nb;
     let n = @len(raw);
     if (n < 2) {
@@ -9667,7 +9667,7 @@ fn jb_decode_char(raw: str) -> usize {
 }
 
 /// `x.y`（拼接进 arena 缓冲）。
-fn jb_join2(a: *mut JArena, x: str, y: str) -> str {
+fn jb_join2(a: *mut JSP_Arena, x: str, y: str) -> str {
     let start = (*a).nb;
     jbuf_push_str(a, x);
     jbuf_push(a, 46);
@@ -9676,7 +9676,7 @@ fn jb_join2(a: *mut JArena, x: str, y: str) -> str {
 }
 
 /// `@name`（内建函数名带 `@`，与参考实现一致）。
-fn jb_join_at(a: *mut JArena, x: str) -> str {
+fn jb_join_at(a: *mut JSP_Arena, x: str) -> str {
     let start = (*a).nb;
     jbuf_push(a, 64);
     jbuf_push_str(a, x);
@@ -9685,7 +9685,7 @@ fn jb_join_at(a: *mut JArena, x: str) -> str {
 
 // ---- 读回已建好的 JSON（判定语句种类用）---------------------------------
 
-fn jb_member(a: *mut JArena, o: usize, key: str) -> usize {
+fn jb_member(a: *mut JSP_Arena, o: usize, key: str) -> usize {
     let nd = jget(a, o);
     if (nd.kind != J_OBJ) {
         return 0;
@@ -9702,7 +9702,7 @@ fn jb_member(a: *mut JArena, o: usize, key: str) -> usize {
 }
 
 /// 节点 JSON 的 `k` 值（没有则 `""`）。
-fn jb_kind(a: *mut JArena, idx: usize) -> str {
+fn jb_kind(a: *mut JSP_Arena, idx: usize) -> str {
     let v = jb_member(a, idx, "k");
     if (v == 0) {
         return "";
@@ -9711,7 +9711,7 @@ fn jb_kind(a: *mut JArena, idx: usize) -> str {
 }
 
 /// block-like 表达式：参考实现里它们一出现就终止后缀链与二元链（RFC-0001）。
-fn jb_is_blk_expr(a: *mut JArena, idx: usize) -> bool {
+fn jb_is_blk_expr(a: *mut JSP_Arena, idx: usize) -> bool {
     let k = jb_kind(a, idx);
     if (@len(k) == 0) {
         return false;
@@ -9727,38 +9727,39 @@ fn jb_is_blk_expr(a: *mut JArena, idx: usize) -> bool {
 
 // ---- 小的节点构造器（键序就是调用次序）-----------------------------------
 
-fn jb_n1(a: *mut JArena, kind: str) -> usize {
+fn jb_n1(a: *mut JSP_Arena, kind: str) -> usize {
     let o = jobj_new(a);
     jadd_kv(a, o, "k", jstr(a, kind));
     return o;
 }
 
 /// 不带 `k` 的对象（参考实现里 if 分支 / match 臂 / 结构体字面量字段都是这种）。
-fn jb_o2(a: *mut JArena, k1: str, v1: usize) -> usize {
+fn jb_o2(a: *mut JSP_Arena, k1: str, v1: usize) -> usize {
     let o = jobj_new(a);
     jadd_kv(a, o, k1, v1);
     return o;
 }
 
-fn jb_o3(a: *mut JArena, k1: str, v1: usize, k2: str, v2: usize) -> usize {
+fn jb_o3(a: *mut JSP_Arena, k1: str, v1: usize, k2: str, v2: usize) -> usize {
     let o = jb_o2(a, k1, v1);
     jadd_kv(a, o, k2, v2);
     return o;
 }
 
-fn jb_n2(a: *mut JArena, kind: str, k1: str, v1: usize) -> usize {
+fn jb_n2(a: *mut JSP_Arena, kind: str, k1: str, v1: usize) -> usize {
     let o = jb_n1(a, kind);
     jadd_kv(a, o, k1, v1);
     return o;
 }
 
-fn jb_n3(a: *mut JArena, kind: str, k1: str, v1: usize, k2: str, v2: usize) -> usize {
+fn jb_n3(a: *mut JSP_Arena, kind: str, k1: str, v1: usize, k2: str, v2: usize) -> usize {
     let o = jb_n2(a, kind, k1, v1);
     jadd_kv(a, o, k2, v2);
     return o;
 }
 
-fn jb_n4(a: *mut JArena, kind: str, k1: str, v1: usize, k2: str, v2: usize, k3: str, v3: usize) -> usize {
+fn jb_n4(a: *mut JSP_Arena, kind: str, k1: str, v1: usize, k2: str, v2: usize, k3: str, v3:
+    usize) -> usize {
     let o = jb_n3(a, kind, k1, v1, k2, v2);
     jadd_kv(a, o, k3, v3);
     return o;
@@ -9977,7 +9978,7 @@ fn jb_looks_like_init(p: *mut P) -> bool {
 ///   * `;` 结束一条语句；
 ///   * 末尾**没有** `;` 的表达式语句是块的 tail（不放进 stmts）；
 ///   * block-like 语句（while/for/裸块）自带 `}`，后面可选一个 `;`。
-fn jb_block(p: *mut P, a: *mut JArena) -> usize {
+fn jb_block(p: *mut P, a: *mut JSP_Arena) -> usize {
     let o = jobj_new(a);
     let stmts = jarr_new(a);
     var tail = jnull(a);
@@ -10026,7 +10027,7 @@ fn jb_block(p: *mut P, a: *mut JArena) -> usize {
     return o;
 }
 
-fn jb_stmt(p: *mut P, a: *mut JArena) -> usize {
+fn jb_stmt(p: *mut P, a: *mut JSP_Arena) -> usize {
     skip_trivia(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("kw_let") or t == selflex.tag_id("kw_var")) {
@@ -10083,7 +10084,7 @@ fn jb_stmt(p: *mut P, a: *mut JArena) -> usize {
     return jb_n2(a, "expr", "e", target);
 }
 
-fn jb_let(p: *mut P, a: *mut JArena, is_var: bool) -> usize {
+fn jb_let(p: *mut P, a: *mut JSP_Arena, is_var: bool) -> usize {
     (*p).i += 1;
     var name = "";
     skip_inline(p);
@@ -10110,7 +10111,7 @@ fn jb_let(p: *mut P, a: *mut JArena, is_var: bool) -> usize {
     return o;
 }
 
-fn jb_spawn(p: *mut P, a: *mut JArena, is_detach: bool) -> usize {
+fn jb_spawn(p: *mut P, a: *mut JSP_Arena, is_detach: bool) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     let callee = jb_expr(p, a, 1);
@@ -10119,7 +10120,7 @@ fn jb_spawn(p: *mut P, a: *mut JArena, is_detach: bool) -> usize {
     return o;
 }
 
-fn jb_while(p: *mut P, a: *mut JArena) -> usize {
+fn jb_while(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     skip_inline(p);
     var cond = jnull(a);
@@ -10147,7 +10148,7 @@ fn jb_while(p: *mut P, a: *mut JArena) -> usize {
     return o;
 }
 
-fn jb_for(p: *mut P, a: *mut JArena) -> usize {
+fn jb_for(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     skip_inline(p);
     var paren = false;
@@ -10189,7 +10190,7 @@ fn jb_for(p: *mut P, a: *mut JArena) -> usize {
 
 /// 表达式：precedence climbing（优先级表与 B3 的 `parse_expr` 完全一致，
 /// `catch` / `orelse` 收在最低）。
-fn jb_expr(p: *mut P, a: *mut JArena, min_prec: i32) -> usize {
+fn jb_expr(p: *mut P, a: *mut JSP_Arena, min_prec: i32) -> usize {
     var left = jb_unary(p, a);
     while (true) {
         if (jb_is_blk_expr(a, left)) {
@@ -10225,7 +10226,7 @@ fn jb_expr(p: *mut P, a: *mut JArena, min_prec: i32) -> usize {
 }
 
 /// `catch |e| handler`：handler 是块表达式（`k:"block"`）或一个表达式。
-fn jb_catch(p: *mut P, a: *mut JArena, left: usize) -> usize {
+fn jb_catch(p: *mut P, a: *mut JSP_Arena, left: usize) -> usize {
     (*p).i += 1;
     jb_nl(p);
     var bind = jnull(a);
@@ -10252,7 +10253,7 @@ fn jb_catch(p: *mut P, a: *mut JArena, left: usize) -> usize {
     return o;
 }
 
-fn jb_unary(p: *mut P, a: *mut JArena) -> usize {
+fn jb_unary(p: *mut P, a: *mut JSP_Arena) -> usize {
     jb_nl(p);
     let t = tag_at(p, 0);
     var opname = "";
@@ -10295,7 +10296,7 @@ fn jb_unary(p: *mut P, a: *mut JArena) -> usize {
     return node;
 }
 
-fn jb_try(p: *mut P, a: *mut JArena) -> usize {
+fn jb_try(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     jb_nl(p);
     if (is_tok(p, "l_brace")) {
@@ -10316,7 +10317,7 @@ fn jb_try(p: *mut P, a: *mut JArena) -> usize {
     return jb_n2(a, "try", "e", inner);
 }
 
-fn jb_postfix(p: *mut P, a: *mut JArena) -> usize {
+fn jb_postfix(p: *mut P, a: *mut JSP_Arena) -> usize {
     var cur = jb_primary(p, a);
     while (true) {
         if (jb_is_blk_expr(a, cur)) {
@@ -10383,7 +10384,7 @@ fn jb_postfix(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// `(...)` 实参表（当前是 `(`）→ `[<expr>...]`。
-fn jb_args_tail(p: *mut P, a: *mut JArena) -> usize {
+fn jb_args_tail(p: *mut P, a: *mut JSP_Arena) -> usize {
     let args = jarr_new(a);
     if (is_tok(p, "l_paren")) {
         (*p).i += 1;
@@ -10414,7 +10415,7 @@ fn jb_args_tail(p: *mut P, a: *mut JArena) -> usize {
     return args;
 }
 
-fn jb_call(p: *mut P, a: *mut JArena, callee: usize, targs: usize) -> usize {
+fn jb_call(p: *mut P, a: *mut JSP_Arena, callee: usize, targs: usize) -> usize {
     let args = jb_args_tail(p, a);
     let o = jb_n3(a, "call", "callee", callee, "type_args", targs);
     jadd_kv(a, o, "args", args);
@@ -10422,7 +10423,7 @@ fn jb_call(p: *mut P, a: *mut JArena, callee: usize, targs: usize) -> usize {
 }
 
 /// `{ name: expr, ... }`（当前是 `{`）。
-fn jb_struct_init(p: *mut P, a: *mut JArena, name: str, targs: usize) -> usize {
+fn jb_struct_init(p: *mut P, a: *mut JSP_Arena, name: str, targs: usize) -> usize {
     let fields = jarr_new(a);
     let old_nl = (*p).nl;
     (*p).nl = false;
@@ -10463,7 +10464,7 @@ fn jb_struct_init(p: *mut P, a: *mut JArena, name: str, targs: usize) -> usize {
 }
 
 /// `[expr]` / `[a..b]` / `[..b]`（当前是 `[`）。
-fn jb_index(p: *mut P, a: *mut JArena, obj: usize) -> usize {
+fn jb_index(p: *mut P, a: *mut JSP_Arena, obj: usize) -> usize {
     (*p).i += 1;
     skip_trivia(p);
     let old_nolit = (*p).no_lit;
@@ -10500,7 +10501,7 @@ fn jb_index(p: *mut P, a: *mut JArena, obj: usize) -> usize {
     return o2;
 }
 
-fn jb_primary(p: *mut P, a: *mut JArena) -> usize {
+fn jb_primary(p: *mut P, a: *mut JSP_Arena) -> usize {
     jb_nl(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("int_lit")) {
@@ -10616,7 +10617,7 @@ fn jb_primary(p: *mut P, a: *mut JArena) -> usize {
     return jb_n1(a, "null_lit");
 }
 
-fn jb_ident(p: *mut P, a: *mut JArena) -> usize {
+fn jb_ident(p: *mut P, a: *mut JSP_Arena) -> usize {
     let name = text_at(p, 0);
     // `error.NAME` → ident "error.NAME"（团队约定，与参考实现一致）
     if (text.eql(name, "error") and at_k(p, 1, "dot") and at_k(p, 2, "ident")) {
@@ -10649,7 +10650,7 @@ fn jb_ident(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// `@name` / `@name(args)` / `@name(T, args)`。
-fn jb_builtin(p: *mut P, a: *mut JArena) -> usize {
+fn jb_builtin(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     // **`@` 与内置名之间允许 trivia**（M3-288 本轮；gate probe 116 的根因）：
     // 参考实现（以及 `--cc=self` 自己的扫描器）允许 `@` 后换行/注释再写内置名 ——
@@ -10697,7 +10698,7 @@ fn jb_builtin(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// `jd_type` 的兜底结果（`{"t":"named","name":""}`）——用来判定"这里不是类型"。
-fn jb_is_empty_named(a: *mut JArena, idx: usize) -> bool {
+fn jb_is_empty_named(a: *mut JSP_Arena, idx: usize) -> bool {
     let k = jb_member(a, idx, "t");
     if (k == 0) {
         return false;
@@ -10713,7 +10714,7 @@ fn jb_is_empty_named(a: *mut JArena, idx: usize) -> bool {
 }
 
 /// 已经消费了 `(` 之后的实参表（读到 `)` 为止）。
-fn jb_args_tail2(p: *mut P, a: *mut JArena) -> usize {
+fn jb_args_tail2(p: *mut P, a: *mut JSP_Arena) -> usize {
     let args = jarr_new(a);
     let old_nolit = (*p).no_lit;
     (*p).no_lit = false;
@@ -10742,7 +10743,7 @@ fn jb_args_tail2(p: *mut P, a: *mut JArena) -> usize {
 }
 
 /// `[N]T{...}` / `[_]T{...}` / `[N_param]T{...}` / 无类型 `[a, b]`（当前是 `[`）。
-fn jb_array_lit(p: *mut P, a: *mut JArena) -> usize {
+fn jb_array_lit(p: *mut P, a: *mut JSP_Arena) -> usize {
     let save = (*p).i;
     let old_nl = (*p).nl;
     (*p).nl = true;
@@ -10842,7 +10843,7 @@ fn jb_array_lit(p: *mut P, a: *mut JArena) -> usize {
     return o2;
 }
 
-fn jb_if(p: *mut P, a: *mut JArena) -> usize {
+fn jb_if(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     let branches = jarr_new(a);
     var elseb = jnull(a);
@@ -10903,7 +10904,7 @@ fn jb_if(p: *mut P, a: *mut JArena) -> usize {
     return o;
 }
 
-fn jb_match(p: *mut P, a: *mut JArena) -> usize {
+fn jb_match(p: *mut P, a: *mut JSP_Arena) -> usize {
     (*p).i += 1;
     let old_nolit = (*p).no_lit;
     (*p).no_lit = true;
@@ -10954,7 +10955,7 @@ fn jb_match(p: *mut P, a: *mut JArena) -> usize {
     return o;
 }
 
-fn jb_pattern(p: *mut P, a: *mut JArena) -> usize {
+fn jb_pattern(p: *mut P, a: *mut JSP_Arena) -> usize {
     skip_inline(p);
     let t = tag_at(p, 0);
     if (t == selflex.tag_id("dot") and at_k(p, 1, "ident")) {
@@ -11055,7 +11056,7 @@ fn json_build(alloc_size: usize, src: str, path: str, with_bodies: bool) -> i32 
         return -1;
     };
     // `nn` 从 1 开始：0 号槽是"空"哨兵（任何索引 0 都当 `null`）
-    var a0 = JArena {
+    var a0 = JSP_Arena {
         nodes: nodes_raw as *mut JNode,
         nn: 1,
         cap: jcap,

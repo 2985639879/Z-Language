@@ -1,0 +1,359 @@
+module main;
+
+// Z 版统一 CLI：四个子命令只做参数分派，实际工作仍由各 std 模块的公开入口完成。
+//
+//   z build <out> @<src>
+//   z ast [--stmts] <file...>
+//   z diag <file...>
+//   z fmt [--write] <path>
+//   z --version
+
+import std.fs;
+import std.io;
+import std.process;
+import std.selfcheck;
+import std.selfexpr;
+import std.selffmt;
+import std.selfparse;
+import std.text;
+
+fn cmd_build() -> i32 {
+    if (process.proc_argc() < 4) {
+        io.eprintln("usage: calc <out-path> \"<expr>\"");
+        return 2;
+    }
+    let out = process.proc_arg(2);
+    var src = process.proc_arg(3);
+    var src_path = "";
+    if (@len(src) > 1 and src[0] == 64) {
+        let sp_tmp = src[1..];
+        src_path = sp_tmp;
+        let src_tmp = fs.fs_read_file(src_path) catch |e| {
+            io.eprintln("calc: cannot read source file");
+            return 2;
+        };
+        src = src_tmp;
+    }
+    var mono_ok: bool = true;
+    let mono_src = selfexpr.monomorphize_shape(src, &mut mono_ok);
+    if (not mono_ok) {
+        return 2;
+    }
+    src = mono_src;
+    if (selfexpr.refuse_unsupported_shape(src)) {
+        return 2;
+    }
+    var has_while = false;
+    var has_let = false;
+    var i: usize = 0;
+    while (i + 5 <= @len(src)) {
+        if (src[i] == 119 and src[i + 1] == 104 and src[i + 2] == 105 and src[i + 3] == 108 and
+            src[i + 4] == 101) {
+            has_while = true;
+            break;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i + 2 <= @len(src)) {
+        if (src[i] == 105 and src[i + 1] == 102) {
+            has_while = true;
+            break;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i + 3 <= @len(src)) {
+        if (src[i] == 108 and src[i + 1] == 101 and src[i + 2] == 116) {
+            has_let = true;
+            break;
+        }
+        i += 1;
+    }
+    var has_struct = false;
+    var si: usize = 0;
+    while (si + 6 <= @len(src)) {
+        if (src[si] == 115 and src[si + 1] == 116 and src[si + 2] == 114 and src[si + 3] == 117
+            and src[si + 4] == 99 and src[si + 5] == 116) {
+            has_struct = true;
+            break;
+        }
+        si += 1;
+    }
+    var has_fn = false;
+    var fi2: usize = 0;
+    while (fi2 + 2 <= @len(src)) {
+        if (src[fi2] == 102 and src[fi2 + 1] == 110 and fi2 + 2 < @len(src) and src[fi2 + 2] ==
+            32) {
+            has_fn = true;
+            break;
+        }
+        fi2 += 1;
+    }
+    var n: usize = 0;
+    var is_pe = false;
+    if (@len(out) >= 4) {
+        if (out[@len(out) - 4] == 46 and out[@len(out) - 3] == 101 and out[@len(out) - 2] == 120
+            and out[@len(out) - 1] == 101) {
+            is_pe = true;
+        }
+    }
+    if (is_pe) {
+        n = selfexpr.compile_pe_exit(out, src);
+    } else if (has_fn) {
+        n = selfexpr.compile_fn_imports_exit(out, src, src_path);
+    }
+    if (n == 0 and has_struct) {
+        n = selfexpr.compile_struct_exit(out, src);
+    }
+    if (n == 0 and has_while) {
+        n = selfexpr.compile_flow_exit(out, src);
+    }
+    if (n == 0 and has_let) {
+        n = selfexpr.compile_prog_exit(out, src);
+    }
+    if (n == 0) {
+        n = selfexpr.compile_expr_exit(out, src);
+    }
+    if (n == 0) {
+        io.eprintln("calc: no output produced (see the named diagnostic above, if any)");
+        return 2;
+    }
+    io.eprintln("calc: backend ok");
+    return 0;
+}
+
+fn is_stmts_flag(a: str) -> bool {
+    if (@len(a) != 7) {
+        return false;
+    }
+    if (a[0] != 45 or a[1] != 45) {
+        return false;
+    }
+    return a[2] == 115 and a[3] == 116 and a[4] == 109 and a[5] == 116 and a[6] == 115;
+}
+
+fn is_json_decls_flag(a: str) -> bool {
+    if (@len(a) != 12) {
+        return false;
+    }
+    if (a[0] != 45 or a[1] != 45) {
+        return false;
+    }
+    if (a[2] != 106 or a[3] != 115 or a[4] != 111 or a[5] != 110) {
+        return false;
+    }
+    if (a[6] != 45) {
+        return false;
+    }
+    return a[7] == 100 and a[8] == 101 and a[9] == 99 and a[10] == 108 and a[11] == 115;
+}
+
+fn is_json_body_flag(a: str) -> bool {
+    if (@len(a) != 11) {
+        return false;
+    }
+    if (a[0] != 45 or a[1] != 45) {
+        return false;
+    }
+    if (a[2] != 106 or a[3] != 115 or a[4] != 111 or a[5] != 110) {
+        return false;
+    }
+    if (a[6] != 45) {
+        return false;
+    }
+    return a[7] == 98 and a[8] == 111 and a[9] == 100 and a[10] == 121;
+}
+
+fn is_option(a: str) -> bool {
+    return @len(a) >= 2 and a[0] == 45 and a[1] == 45;
+}
+
+fn cmd_ast() -> i32 {
+    let argc = process.proc_argc();
+    var want_stmts = false;
+    var want_json_decls = false;
+    var want_json_body = false;
+    var base: usize = 2;
+    if (argc >= 3) {
+        let first = process.proc_arg(2);
+        if (is_stmts_flag(first)) {
+            want_stmts = true;
+            base = 3;
+        } else if (is_json_decls_flag(first)) {
+            want_json_decls = true;
+            base = 3;
+        } else if (is_json_body_flag(first)) {
+            want_json_body = true;
+            base = 3;
+        } else if (is_option(first)) {
+            io.eprintln(
+                "zast: unknown option (only --stmts / --json-decls / --json-body are accepted)");
+            io.eprintln("  usage: zast [--stmts|--json-decls|--json-body] <file...>");
+            return 2;
+        }
+    }
+    var idx: usize = base;
+    while (idx < argc) {
+        let path = process.proc_arg(idx);
+        let src = fs.fs_read_file(path) catch |e| {
+            io.print(path);
+            io.println(" read_failed");
+            idx += 1;
+            continue;
+        };
+        if (want_stmts) {
+            selfparse.dump_bodies(@len(src) + 64, src, path);
+        } else if (want_json_decls) {
+            selfparse.json_decls(@len(src) + 64, src, path);
+        } else if (want_json_body) {
+            selfparse.json_bodies(@len(src) + 64, src, path);
+        } else {
+            selfparse.dump(@len(src) + 64, src, path);
+        }
+        idx += 1;
+    }
+    return 0;
+}
+
+fn cmd_diag() -> i32 {
+    var idx: usize = 2;
+    let argc = process.proc_argc();
+    while (idx < argc) {
+        let path = process.proc_arg(idx);
+        let src = fs.fs_read_file(path) catch |e| {
+            idx += 1;
+            continue;
+        };
+        selfcheck.scan(@len(src) + 64, src);
+        idx += 1;
+    }
+    return 0;
+}
+
+fn is_write_flag(arg: str) -> bool {
+    return text.eql(arg, "--write");
+}
+
+fn append_str(buf: *mut u8, len: *mut usize, s: str) -> void {
+    var i: usize = 0;
+    while (i < @len(s)) {
+        *(buf + (*len)) = s[i];
+        (*len) += 1;
+        i += 1;
+    }
+}
+
+fn append_usize(buf: *mut u8, len: *mut usize, n0: usize) -> void {
+    var digits_raw = @alloc(32) catch |e| {
+        return;
+    };
+    var digits: *mut u8 = digits_raw as *mut u8;
+    var n = n0;
+    var d: usize = 0;
+    if (n == 0) {
+        *(digits) = 48;
+        d = 1;
+    }
+    while (n > 0) {
+        *(digits + d) = 48 + ((n % 10) as u8);
+        d += 1;
+        n = n / 10;
+    }
+    while (d > 0) {
+        d -= 1;
+        * (buf + (*len)) = *(digits + d);
+        (*len) += 1;
+    }
+}
+
+fn report(code: str, msg: str, line: usize, col: usize) -> void {
+    var raw = @alloc(512) catch |e| {
+        io.eprintln("error[E0903c]: zfmt: diagnostic allocation failed");
+        return;
+    };
+    var buf: *mut u8 = raw as *mut u8;
+    var len: usize = 0;
+    append_str(buf, &mut len, "error[");
+    append_str(buf, &mut len, code);
+    append_str(buf, &mut len, "]: ");
+    append_str(buf, &mut len, msg);
+    append_str(buf, &mut len, " at ");
+    append_usize(buf, &mut len, line);
+    append_str(buf, &mut len, ":");
+    append_usize(buf, &mut len, col);
+    append_str(buf, &mut len, " (no output written)");
+    io.eprintln(selffmt.result_str(buf, len));
+}
+
+fn cmd_fmt() -> i32 {
+    let argc = process.proc_argc();
+    var write_back = false;
+    var path_index: usize = 2;
+    if (argc == 4 and is_write_flag(process.proc_arg(2))) {
+        write_back = true;
+        path_index = 3;
+    } else if (argc != 3) {
+        io.eprintln("usage: zfmt [--write] <path>");
+        return 2;
+    }
+    let path = process.proc_arg(path_index);
+    let src = fs.fs_read_file(path) catch |e| {
+        io.eprintln("error[E0901]: zfmt: cannot read input file");
+        return 1;
+    };
+    let cap = @len(src) * 4 + 4096;
+    var raw = @alloc(cap) catch |e| {
+        report("E0903c", "zfmt: output allocation failed", 1, 1);
+        return 1;
+    };
+    var out: *mut u8 = raw as *mut u8;
+    var diag = selffmt.FmtDiag { code: 0, line: 1, col: 1 };
+    let len = selffmt.format_diag(src, out, cap, &mut diag) catch |e| {
+        if (diag.code == 1) {
+            report("E0903a", "zfmt: lexical error", diag.line, diag.col);
+        } else if (diag.code == 2) {
+            report("E0903b", "zfmt: nesting/structure error", diag.line, diag.col);
+        } else if (diag.code == 3) {
+            report("E0903c", "zfmt: output budget exceeded", diag.line, diag.col);
+        } else {
+            report("E0903", "zfmt: unsupported source shape", diag.line, diag.col);
+        }
+        return 1;
+    };
+    if (write_back) {
+        fs.fs_write_file(path, out, len) catch |e| {
+            io.eprintln("error[E0901]: zfmt: cannot write output file");
+            return 1;
+        };
+    } else {
+        io.print(selffmt.result_str(out, len));
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    if (process.proc_argc() < 2) {
+        io.eprintln("usage: z <build|ast|diag|fmt|--version> [args]");
+        return 2;
+    }
+    let cmd = process.proc_arg(1);
+    if (text.eql(cmd, "build")) {
+        return cmd_build();
+    }
+    if (text.eql(cmd, "ast")) {
+        return cmd_ast();
+    }
+    if (text.eql(cmd, "diag")) {
+        return cmd_diag();
+    }
+    if (text.eql(cmd, "fmt")) {
+        return cmd_fmt();
+    }
+    if (text.eql(cmd, "--version")) {
+        io.println("z 0.1.0");
+        return 0;
+    }
+    io.eprintln("usage: z <build|ast|diag|fmt|--version> [args]");
+    return 2;
+}

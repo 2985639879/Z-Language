@@ -16722,3 +16722,45 @@ sh tools/fmt_parity.sh                  # 幂等率测量
 zfmt 具名 E0903b/c 拒绝），属显式预算边界，不进语料不标 ok。
 下一片建议：`z fmt --formatter=self` oracle-only 显式分派；把 `std/*.z`（42 个，已旁证全绿）正式纳入
 parity 语料；`E0903b/c` 的行列定位已在 CLI 层验证，后续可加进 `tests/negative` 风格的固化用例。
+
+## 附 690：M3-315（2026-12-10）— **M4：Z 版统一 CLI**（`build`/`ast`/`diag`/`fmt` 合一）
+
+### 一、能力
+
+**`selfhost/z.z`**（359 行）：单一 Z 可执行文件，薄分派到 `selfexpr`/`selfparse`/`selfcheck`/`selffmt` 公开入口 ✓
+```
+z build <out> @<src>     # 编译（等价 zself）
+z ast [--stmts] <file>   # AST dump（等价 zast）
+z diag <files>           # 类型检查（等价 zdiag）
+z fmt [--write] <path>   # 格式化（等价 zfmt）
+z --version              # z 0.1.0
+```
+
+**为 Z 扁平顶层命名空间做的内部改名**（仅内部符号）：
+`selfparse.z`：`SP_Arena`/`SP_K_MATCH`/`SP_MAX_NODES`；`selfcheck.z`：`sc_usize_max`；`selffmt.z`：`FMT_K_MATCH` ✓
+（`calc.z`/`selfexpr.z` 未改 ✓）
+
+### 二、逐字节一致性（子 agent 全量 oracle，我复核关键项）
+
+| 子命令 | 证据 |
+|---|---|
+| `build` | hello.z/generics.z 的 ELF、stdout、stderr、rc 与 `zself` **完全相同**（两路 SHA256 一致）✅ |
+| `ast` | **126 文件 × 普通/`--stmts`**：0 mismatch ✅ |
+| `diag` | **83 个负向文件**：诊断行/退出码全一致 ✅ |
+| `fmt` | **149 幂等文件** + `--write`：0 mismatch ✅（我独立跑 parity = 149/0）|
+
+### 三、验收
+
+| 项 | 结果 |
+|---|---|
+| 各模块 `z check` | `selfhost/z.z`、`selfparse.z`、`selfcheck.z`、`selffmt.z`、`selflex.z` **全 ok** ✅ |
+| **自举三阶段定点** | 我独立跑：**FIXPOINT OK**（2341604 字节）✅ |
+| **完整门禁** | 我独立跑：**384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| `fmt_parity` | 我独立跑：**149/0** ✅ |
+| 自举验证 / docs / fmt / fib | 子 agent：126/0/1、PASS、OK(421)、PASS(22) ✅ |
+
+### 四、剩余（如实）
+
+- `z fmt` **默认分派**仍走 Zig（接线要动 `compiler/src/main.zig`，别人工作区，未碰 ✗）
+- **Z 版 `z lint`**：未做 ✗（M3，下一步）
+- **初始种子**仍需一次 Zig（自举语言的固有性质；保留预构建种子后零 Zig ✓）

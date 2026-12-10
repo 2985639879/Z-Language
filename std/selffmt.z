@@ -136,7 +136,7 @@ const MAX_WIDTH: usize = 100;
 
 const K_STMT: usize = 0;
 const K_DECL: usize = 1;
-const K_MATCH: usize = 2;
+const FMT_K_MATCH: usize = 2;
 const K_STRUCT_INIT: usize = 3;
 const K_ARRAY: usize = 4;
 
@@ -966,7 +966,7 @@ fn handle_newline(f: *mut F, i: usize) -> FmtError!void {
     if (top == K_DECL and (*f).in_member_type and (*f).prev == SF_T_COLON) {
         return;
     }
-    if (top == K_DECL or top == K_MATCH) {
+    if (top == K_DECL or top == FMT_K_MATCH) {
         try end_line(f);
         (*f).pending_newlines = 1;
         if (top == K_DECL) {
@@ -997,7 +997,7 @@ fn handle_line_comment(f: *mut F, i: usize) -> FmtError!void {
     let top = top_kind(f);
     if (top == K_DECL) {
         finish_statement(f);
-    } else if (top == K_MATCH) {
+    } else if (top == FMT_K_MATCH) {
         reset_match_arm(f);
     }
     return;
@@ -1089,7 +1089,7 @@ fn handle_comma(f: *mut F, i: usize) -> FmtError!void {
             }
             return;
         }
-        if (top == K_MATCH) {
+        if (top == FMT_K_MATCH) {
             if ((*f).line_len != 0) {
                 try append_punct(f, 44);
                 if (not trailing) {
@@ -1246,7 +1246,7 @@ fn take_frame(f: *mut F) -> BraceFrame {
         let p = *((*f).pending + (*f).pending_len);
         is_stmt = p.is_stmt;
         if (p.kind == C_MATCH) {
-            kind = K_MATCH;
+            kind = FMT_K_MATCH;
         } else if (p.kind == C_DECL) {
             kind = K_DECL;
         }
@@ -1290,14 +1290,14 @@ fn is_error_set_brace(f: *mut F, i: usize) -> bool {
 fn post_close(f: *mut F, frame: BraceFrame, next_i: usize) -> FmtError!usize {
     var parent_match = false;
     if ((*f).frame_len > 0) {
-        parent_match = (*((*f).frames + (*f).frame_len - 1)).kind == K_MATCH;
+        parent_match = (*((*f).frames + (*f).frame_len - 1)).kind == FMT_K_MATCH;
     }
     if (frame.kind == K_DECL) {
         try end_line(f);
         finish_statement(f);
         return maybe_swallow_semicolon(f, next_i);
     }
-    if (frame.kind == K_MATCH) {
+    if (frame.kind == FMT_K_MATCH) {
         if (frame.is_stmt) {
             try end_line(f);
             finish_statement(f);
