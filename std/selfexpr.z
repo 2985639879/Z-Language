@@ -16816,7 +16816,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
     var cq: usize = *pos;
     var pbase: usize = usize_max(); // 指针变量的槽号
     var off: usize = 0; // 静态**元素下标**（格）；元素步长向高地址（升序布局）
-    var foff: usize = usize_max(); // 静态**字段号**；字段在元素内向低地址
+    var foff: usize = usize_max(); // 静态**字段槽偏移**（fe_fld_slot 前缀和）；字段在元素内向低地址
     var islot: usize = usize_max(); // 运行期下标槽
     var pcop: u8 = 0; // 0 = 普通赋值 `=`；否则是复合赋值运算符（`+ - * / %`）
     var has_ptr = false;
@@ -16928,7 +16928,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 return c;
             }
             var c3 = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + bsym)); // rax = P
-            c3 = cg_mem32(code, c3, 0x48, 0x8b, 0, 0, (4294967296 - (bfi * 8)) as u32); // rax = 字段
+            c3 = cg_mem32(code, c3, 0x48, 0x8b, 0, 0, (4294967296 - (fe_fld_slot(ctx, src, bsi,
+                bfi) * 8)) as u32); // rax = 字段（字段号前面可能有多槽字段，按槽前缀和寻址）
             c3 = cg_st_rax(code, c3, bs3); // 基址
             * (code + c3) = 0x31; // xor eax,eax（下标从 0 起）
             * (code + (c3 + 1)) = 0xc0;
@@ -17142,7 +17143,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 * err = true;
                 return c;
             }
-            foff = fi2;
+            foff = fe_fld_slot(ctx, src, fsi2, fi2);
         }
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) != 61) {
@@ -17189,8 +17190,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             c += 4;
         }
         if (foff != usize_max() and foff > 0) {
-            // 元素内字段 f 在**低地址**（`(*P).f`：槽号越大地址越低）⇒ 减 8*f
-            *(code + c) = 0x48; // sub rax, 8*字段号
+            // 元素内字段 f 在**低地址**（`(*P).f`：槽号越大地址越低）⇒ 减 8*槽偏移
+            *(code + c) = 0x48; // sub rax, 8*字段槽偏移
             * (code + (c + 1)) = 0x2d;
             put32le(code, c + 2, ((foff * 8) as i64) as u32);
             c += 6;
@@ -17736,20 +17737,14 @@ fn fe_deref_field_typed(ctx: *mut usize, src: str, sym: usize, off: usize, len: 
 
 /// `(*P).f` 读路径的**形状校验**：只有"恰好占一个槽的标量字段"能经单个 rax 交出。
 /// str（两槽）/ 嵌套结构体 / 定长数组字段一律具名拒绝 —— 绝不读第一格冒充整个值。
-/// 另外要求 `fe_fld_slot(si,fi) == fi`：写路径按"字段号 = 槽偏移"寻址，前面有多槽字段时
-/// 两者不再相等，这时读写会落到不同地址（静默错值），必须拒绝而不是猜。
+/// 字段的地址由读、写两条路径共同使用 `fe_fld_slot(si,fi)` 计算，所以字段**前面**有
+/// 多槽字段完全合法；这里只限制被读字段本身的宽度。
 fn fe_deref_field_scalar(ctx: *mut usize, src: str, off: usize, len: usize, si: usize, fi: usize,
     err: *mut bool) -> bool {
     if (fe_fld_is_str(ctx, src, si, fi) or fe_fld_ty_struct(ctx, src, si, fi) != usize_max() or
         fe_fld_arr_len(ctx, src, si, fi) > 0) {
         fe_diag("selfexpr", "error[E0901]: `(*P).", src, off, len,
             "`：这个字段占多个槽（str / 嵌套结构体 / 定长数组），--cc=self 的表达式通道只交出一个机器字；请逐字段读、或先 `let` 绑定整个结构体再取");
-        * err = true;
-        return false;
-    }
-    if (fe_fld_slot(ctx, src, si, fi) != fi) {
-        fe_diag("selfexpr", "error[E0901]: `(*P).", src, off, len,
-            "`：字段前面有多槽字段，本后端的解引用字段寻址（字段号 = 槽偏移）在这里不成立；请把多槽字段移到结构体末尾，或改用 `&T` 引用形参");
         * err = true;
         return false;
     }
@@ -36628,9 +36623,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             }
                             * pos = dfa;
                             let dc = cg_ld_rax(code, c0, *(ctx + FE_CTX_VBASE + dsym)); // 指针值
-                            // 字段 f 在元素内**低地址**（与写路径 `sub rax,8*f` 同一布局）
-                            return cg_mem32(code, dc, 0x48, 0x8b, 0, 0, (4294967296 - (dfi * 8))
-                                as u32);
+                            // 字段 f 在元素内**低地址**（与写路径 `sub rax,8*槽偏移` 同一布局）
+                            return cg_mem32(code, dc, 0x48, 0x8b, 0, 0, (4294967296 - (
+                                fe_fld_slot(ctx, src, dsi, dfi) * 8)) as u32);
                         }
                     }
                 }

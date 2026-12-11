@@ -16957,3 +16957,43 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 ### 五、下一步
 
 实现**多槽字段之后的解引用寻址**（`(*P).field`，当前面字段是多槽（str/聚合）时）⇒ 让 `zast`/`zdiag`/`zfmt`/`z` 能被 `zself` 编出 ⇒ **Z-only 全链** ✓
+
+## 附 696：M3-321（2026-12-11）— **多槽字段后的解引用寻址**落地（Z-only 构建的又一块地基）；实验分支**不留半成品**
+
+### 一、能力（`std/selfexpr.z`，+11/−16）
+
+`(*P).field` 的**读/普通写/`*((*P).f+i)` 基址**统一走 `fe_fld_slot`（**前缀和**槽偏移）✓
+**删除"字段前面有多槽字段"的误拒** ✓（被读字段本身是 `str`/聚合时仍**具名拒绝** ✗）
+
+### 二、实测（有实证，非猜）
+
+- `deref_multi`（str 前置字段）：**输出 `4242`**，rc=0 ✅
+- `deref_aggregate`（str + 嵌套结构体 + `[9]u8` 前置）：**输出 `424212`**，rc=0 ✅
+
+### 三、验收（全部绿）
+
+| 项 | 结果 |
+|---|---|
+| **自举三阶段定点** | s2 = s3，逐字节相同 ✅ |
+| **自举验证** | 126 / 0 / 1 ✅ |
+| **完整门禁** | **384 passed / 0 failed** ✅ |
+| 四份探针 / fmt / docs / fib | 4×PASS / OK(424) / PASS / PASS(22) ✅ |
+| 全部点名回归 + TLS 四例 + x25519_dh | 全部两通道 cmp=0 ✅ |
+
+### 四、**Z-only 构建的真实状态（诚实，不宣称完成）**
+
+| 工具 | 现状 |
+|---|---|
+| `zself` | ✅ 已自举（定点）|
+| `zast` | ✗ `std/selfparse.z:36` 整结构体解引用读/传递依赖合并 —— 独立切片 |
+| `zdiag` | ✗ `selfcheck.sc_retag` 的 `selflex` 表达式解析 |
+| `zfmt` | ✗ `selffmt.fmt_tok_text` 的 `&mut (*f).src[0]` 取址 |
+| `z` | ✗ `FE_MAX_IMPORTS` 上限 + 脱糖 |
+
+⇒ **本轮交付的是多槽解引用修复**（净能力 ✓），**不宣称四个前端工具已能由 zself 编出** ✓
+**实验分支**（obs/mmap 等未完成）**只保留在 `/tmp/dm/snap_experimental.z`**，**没有混入交付** ✓
+
+### 五、下一步（独立切片）
+
+`(*P).field` 的**整结构体解引用读** + `selflex` 表达式解析 + `&mut (*f).src[0]` 取址 ——
+做完这三项，`zast`/`zdiag`/`zfmt`/`z` 就能由 `zself` 编出 ⇒ **Z-only 全链** ✓
