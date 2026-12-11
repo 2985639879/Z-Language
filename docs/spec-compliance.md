@@ -16921,3 +16921,39 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 1. `z fmt` **默认分派**（`compiler/src/main.zig`，别人工作区 ✗）
 2. **初始 bootstrap 种子**仍需一次 Zig（固有 ✓ 保留预构建种子后零 Zig ✓）
 3. 参考 oracle（`compiler/src/*.zig`）—— 保留作对照，不是生产依赖 ✓
+
+## 附 695：M3-320（2026-12-11）— **Z-only 构建启动**：放行前端模块真源码合并 + 修**模块限定类型名扫描**（消除零诊断失败）
+
+### 一、目标
+
+把剩余仍用 Zig 的部分 Z 化：① `z fmt` 默认分派（`main.zig` 被外部工作流编辑中 ✗ 未动）
+② **Z-only 构建**（用已自举 `zself` 重建整套 Z 工具，全程不调用 Zig）
+
+### 二、本轮完成
+
+1. **白名单扩展**（`std/selfexpr.z`）：`std.selflex`/`selfparse`/`selfcheck`/`selffmt`/`selflint`/`selfdiag`/`selfint`
+   也走**真源码合并**（与 `std.selfe*` 同路径）⇒ Z 前端工具（`zast`/`zdiag`/`zfmt`/`z`）现在可以被自举后端尝试编译 ✓
+   新增 `tools/zonly_build.sh`（构建脚本）。
+2. **修掉零诊断失败**（铁律 ✗）：`ct_skip_ty` 原来只消费 `*mut selflex`，**遗留 `.Tok`** ⇒ 结构体扫描静默 `*err=true` ✗
+   ⇒ 现在**循环消费 `.` + 标识符**（模块限定具名类型 + 泛型后缀）✓
+   独立探针（含 `toks: *mut selflex.Tok` 的结构体）编译+运行成功（`qualified type ok`）✓
+
+### 三、**真实剩余缺口（具名，非零诊断）**
+
+`std/selfparse.z:32` 的 `tag_at` 里 `(*P).i`：**前两个 `str` 字段是多槽**，
+后端**尚不支持多槽字段之后的解引用字段寻址** ⇒ 现在报**具名 E0901** ✓（不再是零诊断 ✓）
+⇒ `zast` 目前**仍不能**由 `zself` 编出（同一限制）—— 这是**下一片**要实现的 ✓
+
+### 四、验收
+
+| 项 | 结果 |
+|---|---|
+| `z check std/selfexpr.z` | ok ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| **自举验证** | **126 / 0 / 1** ✅ |
+| 四份探针 / fmt / docs / fib | 全 PASS / OK(424) / PASS / PASS(22) ✅ |
+| 独立探针（模块限定类型）| 编译+运行成功 ✅ |
+
+### 五、下一步
+
+实现**多槽字段之后的解引用寻址**（`(*P).field`，当前面字段是多槽（str/聚合）时）⇒ 让 `zast`/`zdiag`/`zfmt`/`z` 能被 `zself` 编出 ⇒ **Z-only 全链** ✓

@@ -39592,6 +39592,17 @@ fn fe_slice_is(src: str, off: usize, len: usize, lit: str) -> bool {
     return true;
 }
 
+/// M3-320：Z 前端工具链自身模块（lexer/parser/checker/linter/formatter/diag）也允许**真源码合并**。
+/// --cc=self 的允许表此前只有 `std.selfe*`（后端本体），于是 zast/zdiag/zfmt/z 这些
+/// Z 写的前端工具**不能被自举后端编译**（`import std.selfparse` 等被拒）⇒ Z-only 构建卡死。
+/// 这里放行它们，走与 std.selfe* 完全相同的真源码合并路径，闭环"编译器也能被自举后端编出"。
+fn fe_std_frontend_merge(src: str, no: usize, nlen: usize) -> bool {
+    return fe_slice_is(src, no, nlen, "std.selflex") or fe_slice_is(src, no, nlen,
+        "std.selfparse") or fe_slice_is(src, no, nlen, "std.selfcheck") or fe_slice_is(src, no, nlen,
+        "std.selffmt") or fe_slice_is(src, no, nlen, "std.selflint") or fe_slice_is(src, no, nlen,
+        "std.selfdiag") or fe_slice_is(src, no, nlen, "std.selfint");
+}
+
 /// 跨缓冲比较：`a[ao..ao+len]` 是否等于 `b[bo..bo+len]`（两段来自不同 `str` 时用）。
 fn fe_cross_eq(a: str, ao: usize, b: str, bo: usize, len: usize) -> bool {
     if (ao + len > @len(a) or bo + len > @len(b)) {
@@ -41578,7 +41589,8 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;
             }
-            if (std_sort == 0 and nlen > 9 and fe_slice_is(src, no, 9, "std.selfe")) {
+            if (std_sort == 0 and nlen > 9 and (fe_slice_is(src, no, 9, "std.selfe") or
+                fe_std_frontend_merge(src, no, nlen))) {
                 if (imn < FE_MAX_IMPORTS) {
                     imoff[imn] = narea_len;
                     imlen[imn] = nlen - 4;
@@ -48458,6 +48470,24 @@ fn ct_skip_ty(src: str, pos: *mut usize) -> void {
                 }
             }
             return;
+        }
+        // 模块限定的具名类型：`selflex.Tok` / `pkg.sub.Type`。它们与裸具名类型
+        // 一样只需要保留完整类型文本；旧版在第一个标识符后停下，把 `.Tok`
+        // 误当成结构体的下一个字段起点，最终零诊断失败。
+        while (true) {
+            let before_qual = *pos;
+            ce_skip_ws(src, pos);
+            if (ce_peek(src, *pos) != 46) {
+                *pos = before_qual;
+                break;
+            }
+            * pos += 1;
+            ce_skip_ws(src, pos);
+            if (not sc_tk_start(src, *pos)) {
+                *pos = before_qual;
+                break;
+            }
+            * pos = sx_scan_ident(src, *pos);
         }
         ce_skip_ws(src, pos);
         if (ce_peek(src, *pos) == 60) {
