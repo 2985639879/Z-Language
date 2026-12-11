@@ -16997,3 +16997,40 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 
 `(*P).field` 的**整结构体解引用读** + `selflex` 表达式解析 + `&mut (*f).src[0]` 取址 ——
 做完这三项，`zast`/`zdiag`/`zfmt`/`z` 就能由 `zself` 编出 ⇒ **Z-only 全链** ✓
+
+## 附 697：M3-322（2026-12-12）— **聚合 pointee 解引用读 + `&mut (*P).f` 取址**（Z-only 构建地基）
+
+### 一、能力
+
+- `fe_ty_text_pointee_struct`：解析 `*T`/`*mut T`/`[*]T` 的 pointee 结构体（含模块限定 `selflex.Tok`）✓
+- `fe_struct_deref_let`：`*p` / `*(p+i)` / `*((*p).f+i…)` —— 按 `ST_NF` 分配目标槽、按 `ST_NF*8` 缩放指针偏移、逐槽整结构体拷贝 ✓
+- `fe_ptr_store` 补 `(*P).str = <str>;` **双槽写穿** ✓
+- `fe_addr_of_ptr_field`：`&mut (*P).f` 与 str 字段 `[0]` 取址 ✓
+
+### 二、实测（两通道逐字节一致）
+
+| 用例 | 输出 |
+|---|---|
+| 最小复现 `let t = *p`（Tok 聚合）| **5x / 5x** ✅ |
+| 指针字段/偏移堆 | **1112225x / 1112225x** ✅ |
+| `deref_multi` | **4242** ✅ |
+| `deref_aggregate` | **424212** ✅ |
+
+### 三、验收
+
+| 项 | 结果 |
+|---|---|
+| **自举三阶段定点** | FIXPOINT（s2 = s3）✅ |
+| **自举验证** | 126 / 0 / 1 ✅ |
+| **完整门禁** | **384 passed / 0 failed**（我**独占**重跑；首次并发跑有 21 个临时产物缺失失败 ✗ 属污染）|
+| 四份探针 / fmt / docs / fib | 全 PASS / OK(424) / PASS / PASS(22) ✅ |
+
+### 四、Z-only 构建现状（诚实）
+
+`zast`/`zdiag`/`zfmt`/`z` **仍具名拒绝**（不是静默失败 ✓）：
+- `zast`：`tag_at` 的 `selflex.m(…)` 接收者解析 + `[46]KwEntry` comptime 结构体数组/容量
+- `zdiag`：`sc_retag` 的 selflex 标识符解析
+- `zfmt`：`fmt_tok_text` 的字符串值位置
+- `z`：`FE_MAX_IMPORTS` 上限
+
+⇒ **每一片都要单独做**；本轮只交付**聚合解引用读 + 取址** 这一块净能力 ✓

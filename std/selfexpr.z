@@ -7775,6 +7775,68 @@ fn fe_ty_text_struct(ctx: *mut usize, src: str, from: usize, to: usize) -> usize
     return si;
 }
 
+/// 指针类型文本的 pointee 若是非 enum 结构体，返回它的池下标。
+/// 接受裸名字（符号的 ETO/ETL 已去掉 `*`）与 `*T` / `*mut T` / `[*]T`；
+/// 模块限定名 `selflex.Tok` 按最后一段 `Tok` 查合并后的结构体池。
+fn fe_ty_text_pointee_struct(ctx: *mut usize, src: str, from: usize, to: usize) -> usize {
+    var p = from;
+    var e = to;
+    while (p < e and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    while (e > p and fe_is_space_byte(src[e - 1])) {
+        e -= 1;
+    }
+    if (p < e and src[p] == 91) {
+        p += 1;
+        while (p < e and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        if (p >= e or src[p] != 42) {
+            return usize_max();
+        }
+        p += 1;
+        while (p < e and fe_is_space_byte(src[p])) {
+            p += 1;
+        }
+        if (p >= e or src[p] != 93) {
+            return usize_max();
+        }
+        p += 1;
+    } else if (p < e and src[p] == 42) {
+        p += 1;
+    }
+    while (p < e and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    if (kw_at(src, p, "mut")) {
+        p += 3;
+    } else if (kw_at(src, p, "const")) {
+        p += 5;
+    }
+    while (p < e and fe_is_space_byte(src[p])) {
+        p += 1;
+    }
+    var last = p;
+    var q = p;
+    while (q < e) {
+        let a = sx_scan_ident(src, q);
+        if (a == q) {
+            return usize_max();
+        }
+        last = q;
+        q = a;
+        if (q == e) {
+            return fe_ty_text_struct(ctx, src, last, q);
+        }
+        if (src[q] != 46) {
+            return usize_max();
+        }
+        q += 1;
+    }
+    return usize_max();
+}
+
 /// `si` 的第 `fi` 个字段的类型如果是**非 enum 的结构体**，返回其池下标。
 fn fe_fld_ty_struct(ctx: *mut usize, src: str, si: usize, fi: usize) -> usize {
     if (si >= FE_MAX_STRUCTS or fi >= FE_MAX_FIELDS) {
@@ -16427,6 +16489,96 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
     return c;
 }
 
+/// `&mut (*P).f` / `&mut (*P).f[i]` 的取址：指针字段的 pointee 已可解析时，
+/// 与本地结构体 `&P.f` 同一地址模型（元素基址 - 8*字段槽偏移）；`str` 字段的
+/// 下标取的是**缓冲区字节地址**（先读 ptr 槽再加字节下标）。
+/// 形状不符 → `usize_max()`，交回既有 `fe_addr_of` 通道。
+fn fe_addr_of_ptr_field(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so:
+    *mut usize, sl: *mut usize, ns: *mut usize, ctx: *mut usize) -> usize {
+    var q = *pos;
+    ce_skip_ws(src, &mut q);
+    if (kw_at(src, q, "mut")) {
+        q += 3;
+        ce_skip_ws(src, &mut q);
+    }
+    if (ce_peek(src, q) != 40) {
+        return usize_max();
+    }
+    var pq = q + 1;
+    ce_skip_ws(src, &mut pq);
+    if (ce_peek(src, pq) != 42) {
+        return usize_max();
+    }
+    pq += 1;
+    ce_skip_ws(src, &mut pq);
+    let po = pq;
+    let pa = sx_scan_ident(src, pq);
+    let psym = fe_sym_find(so, sl, *ns, src, po, pa - po);
+    pq = pa;
+    ce_skip_ws(src, &mut pq);
+    if (psym == usize_max() or pa == po or ce_peek(src, pq) != 41) {
+        return usize_max();
+    }
+    pq += 1;
+    ce_skip_ws(src, &mut pq);
+    if (ce_peek(src, pq) != 46) {
+        return usize_max();
+    }
+    pq += 1;
+    ce_skip_ws(src, &mut pq);
+    let fo = pq;
+    let fa = sx_scan_ident(src, pq);
+    pq = fa;
+    var fsi: usize = 0;
+    let fi = fe_deref_field_typed(ctx, src, psym, fo, fa - fo, &mut fsi);
+    if (fi == usize_max()) {
+        return usize_max();
+    }
+    let foff = fe_fld_slot(ctx, src, fsi, fi);
+    let isstr = fe_fld_is_str(ctx, src, fsi, fi);
+    let fan = fe_fld_arr_len(ctx, src, fsi, fi);
+    * pos = fa;
+    var c = cg_ld_rax(code, c0, *(ctx + FE_CTX_VBASE + psym));
+    if (isstr) {
+        // str 字段：`&(*P).f` / `&(*P).f[i]` 的基址是缓冲区指针本身（ptr 槽的内容）。
+        c = cg_mem32(code, c, 0x48, 0x8b, 0, 0, (4294967296 - (foff * 8)) as u32);
+    } else {
+        // 单槽字段 / 定长数组字段：地址 = pointee 基址 - 8*字段槽偏移。
+        *(code + c) = 0x48;
+        * (code + (c + 1)) = 0x2d;
+        put32le(code, c + 2, ((foff * 8) as i64) as u32);
+        c += 6;
+    }
+    ce_skip_ws(src, pos);
+    if (ce_peek(src, *pos) == 91) {
+        var idx: usize = 0;
+        var got: usize = 0;
+        let iq = fe_count_scan(src, *pos + 1, 1000000000, &mut idx, &mut got);
+        if (got == 0 or iq >= @len(src) or ce_peek(src, iq) != 93) {
+            fe_diag("selfexpr", "error[E0901]: `&mut (*P).", src, fo, fa - fo,
+                "[i]`：下标只支持十进制字面量（运行期下标不在本切片的取址固定面里）");
+            * err = true;
+            return c;
+        }
+        * pos = iq + 1;
+        if (fan == 0 and not isstr) {
+            fe_diag("selfexpr", "error[E0901]: 对非数组字段 `(*P).", src, fo, fa - fo,
+                "` 取下标地址：只有 `str` 字段（字节视图）与定长数组字段支持 `[i]`");
+            * err = true;
+            return c;
+        }
+        var step: usize = 8;
+        if (isstr) {
+            step = 1;
+        }
+        * (code + c) = 0x48;
+        * (code + (c + 1)) = 0x05;
+        put32le(code, c + 2, ((idx * step) as i64) as u32);
+        c += 6;
+    }
+    return c;
+}
+
 /// 初始化式是不是 `(&NAME[…]) as *mut T`（帧数组取址后转指针）？返回：
 ///   0 = 不是；1 = 是，且 NAME 是**槽数组**（元素各占一个 8 字节槽、**递减**布局）；
 ///   2 = 是，且 NAME 是**字节数组**（`[N]u8`，字节紧凑、升序）。
@@ -17144,6 +17296,36 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 return c;
             }
             foff = fe_fld_slot(ctx, src, fsi2, fi2);
+            // `(*P).str = <str 表达式>;`：字符串字段是 ptr+len 两槽，不能交给
+            // fe_deref_field_scalar / 单槽 fe_expr。与引用形参 `p.f = v` 的写穿序列
+            // 完全一致，字段前缀和多槽偏移仍统一由 fe_fld_slot 给出。
+            if (fe_fld_is_str(ctx, src, fsi2, fi2)) {
+                ce_skip_ws(src, &mut cq);
+                if (ce_peek(src, cq) != 61) {
+                    *err = true;
+                    return c;
+                }
+                cq += 1;
+                ce_skip_ws(src, &mut cq);
+                var ssc2: usize = 0;
+                let fsb2 = fe_str_expr(code, c, &mut ssc2, src, &mut cq, err, so, sl, ns, f_off,
+                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return ssc2;
+                }
+                c = ssc2;
+                c = cg_ld_q(code, c, fsb2); // ptr
+                c = cg_ld_q_cx(code, c, pbase);
+                c = cg_mem32(code, c, 0x48, 0x89, 0, 1, (4294967296 - (foff * 8)) as u32);
+                c = cg_ld_q(code, c, fsb2 + 1); // len（rcx 仍为结构体基址）
+                c = cg_mem32(code, c, 0x48, 0x89, 0, 1, (4294967296 - ((foff + 1) * 8)) as u32);
+                ce_skip_ws(src, &mut cq);
+                if (ce_peek(src, cq) == 59) {
+                    cq += 1;
+                }
+                * pos = cq;
+                return c;
+            }
         }
         ce_skip_ws(src, &mut cq);
         if (ce_peek(src, cq) != 61) {
@@ -21374,6 +21556,173 @@ fn fe_copy_struct_chain(code: *mut u8, c0: usize, ctx: *mut usize, out: *mut usi
         c = cg_store_slot(code, c, to_slot + k);
         k += 1;
     }
+    return c;
+}
+
+/// `let/var NAME = *PTR;`：pointee 是结构体时，把它的 N 个机器字整段拷进 NAME 的槽。
+/// 支持裸指针 `*p` / `*(p + i)`，以及指针字段 `*((*p).f + i + …)`；后者从字段的
+/// 声明类型恢复 pointee（包括 `*mut selflex.Tok`），下标按 `ST_NF * 8` 字节缩放。
+/// 不是已知的结构体 pointee → `usize_max()`，交给原有标量解引用通道，不抢它的诊断。
+fn fe_struct_deref_let(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, so:
+    *mut usize, sl: *mut usize, ns: *mut usize, f_off: *mut usize, f_len: *mut usize, f_start: *mut usize,
+    f_np: *mut usize, nf: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize,
+    ctx: *mut usize, vo: usize, vl: usize) -> usize {
+    var q = *pos;
+    ce_skip_ws(src, &mut q);
+    if (ce_peek(src, q) != 42) {
+        return usize_max();
+    }
+    q += 1;
+    ce_skip_ws(src, &mut q);
+    var closes: usize = 0;
+    while (ce_peek(src, q) == 40) {
+        var look = q + 1;
+        ce_skip_ws(src, &mut look);
+        if (ce_peek(src, look) == 42) {
+            q = look;
+            break; // 这是 `(*p)` 自己的左括号，不是外层表达式括号
+        }
+        closes += 1;
+        q = look;
+    }
+    var psym = usize_max();
+    var fsi: usize = 0;
+    var foff: usize = 0;
+    var si = usize_max();
+    var from_field = false;
+    if (ce_peek(src, q) == 42) {
+        // `(*p).f`：先解析内层指针与字段，再按字段声明里的指针 pointee 定结构体。
+        q += 1;
+        ce_skip_ws(src, &mut q);
+        let po = q;
+        let pa = sx_scan_ident(src, q);
+        psym = fe_sym_find(so, sl, *ns, src, po, pa - po);
+        q = pa;
+        ce_skip_ws(src, &mut q);
+        if (psym == usize_max() or pa == po or ce_peek(src, q) != 41) {
+            return usize_max();
+        }
+        q += 1;
+        ce_skip_ws(src, &mut q);
+        if (ce_peek(src, q) != 46) {
+            return usize_max();
+        }
+        q += 1;
+        ce_skip_ws(src, &mut q);
+        let fo = q;
+        let fa = sx_scan_ident(src, q);
+        let fi = fe_deref_field_typed(ctx, src, psym, fo, fa - fo, &mut fsi);
+        if (fi == usize_max()) {
+            return usize_max();
+        }
+        let fto = *(ctx + FE_CTX_FLD_TO + fsi * FE_MAX_FIELDS + fi);
+        let ftl = *(ctx + FE_CTX_FLD_TL + fsi * FE_MAX_FIELDS + fi);
+        si = fe_ty_text_pointee_struct(ctx, src, fto, fto + ftl);
+        foff = fe_fld_slot(ctx, src, fsi, fi);
+        q = fa;
+        from_field = true;
+    } else {
+        // 裸指针符号：ETO/ETL 是声明里的 pointee 类型片段。
+        let po = q;
+        let pa = sx_scan_ident(src, q);
+        psym = fe_sym_find(so, sl, *ns, src, po, pa - po);
+        if (psym == usize_max() or pa == po) {
+            return usize_max();
+        }
+        let etl = *(ctx + FE_CTX_ETL + psym);
+        if (etl > 0) {
+            let eto = *(ctx + FE_CTX_ETO + psym);
+            si = fe_ty_text_pointee_struct(ctx, src, eto, eto + etl);
+        }
+        q = pa;
+    }
+    if (si == usize_max() or psym == usize_max() or *(ctx + FE_CTX_ENUMS + si) != 0) {
+        return usize_max();
+    }
+    let nsl = *(ctx + FE_CTX_ST_NF + si);
+    if (nsl == 0 or fe_sym_full(*ns)) {
+        *err = true;
+        return c0;
+    }
+    let dst = cg_slot_take(ctx, nsl);
+    let tmp = cg_slot_take(ctx, 2); // 0 = 指针基址，1 = 元素下标累计值
+    if (dst == usize_max() or tmp == usize_max()) {
+        *err = true;
+        return c0;
+    }
+    var c = cg_ld_rax(code, c0, *(ctx + FE_CTX_VBASE + psym));
+    if (from_field) {
+        c = cg_mem32(code, c, 0x48, 0x8b, 0, 0, (4294967296 - (foff * 8)) as u32);
+    }
+    c = cg_st_rax(code, c, tmp);
+    * (code + c) = 0x31; // xor eax,eax（下标从 0 起）
+    * (code + (c + 1)) = 0xc0;
+    c += 2;
+    c = cg_st_rax(code, c, tmp + 1);
+    while (not *err) {
+        ce_skip_ws(src, &mut q);
+        if (ce_peek(src, q) != 43 or (q + 1 < @len(src) and src[q + 1] == 61)) {
+            break;
+        }
+        q += 1;
+        ce_skip_ws(src, &mut q);
+        c = fe_expr(code, c, src, &mut q, err, so, sl, ns, f_off, f_len, f_start, f_np, nf, cs,
+            cto, ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = cg_ld_q_cx(code, c, tmp + 1);
+        c = cg_b3(code, c, 0x48, 0x01, 0xc8); // add rax,rcx
+        c = cg_st_rax(code, c, tmp + 1);
+    }
+    while (ce_peek(src, q) == 41 and closes > 0) {
+        q += 1;
+        closes -= 1;
+    }
+    if (closes > 0) {
+        ce_skip_ws(src, &mut q);
+        if (ce_peek(src, q) != 41) {
+            fe_diag("selfexpr", "error[E0901]: 整结构体解引用读的括号未闭合", src, q, 1,
+                "：形状是 `let t = *p;` / `let t = *(p + i);` / `let t = *((*p).f + i);`");
+            * err = true;
+            return c;
+        }
+        q += 1;
+        closes -= 1;
+    }
+    ce_skip_ws(src, &mut q);
+    if (ce_peek(src, q) != 59) {
+        return usize_max();
+    }
+    // 地址 = 基址 + 下标 * 整个结构体的字节大小；随后逐槽读 [address-8*k]。
+    c = cg_ld_rax(code, c, tmp + 1);
+    * (code + c) = 0x48; // imul rax,rax,ST_NF*8
+    * (code + (c + 1)) = 0x69;
+    * (code + (c + 2)) = 0xc0;
+    put32le(code, c + 3, (nsl * 8) as u32);
+    c += 7;
+    c = cg_ld_q_cx(code, c, tmp);
+    c = cg_b3(code, c, 0x48, 0x01, 0xc8); // add rax,rcx
+    c = cg_st_rax(code, c, tmp);
+    var k: usize = 0;
+    while (k < nsl) {
+        c = cg_ld_rax(code, c, tmp);
+        c = cg_mem32(code, c, 0x48, 0x8b, 0, 0, (4294967296 - (k * 8)) as u32);
+        c = cg_store_slot(code, c, dst + k);
+        k += 1;
+    }
+    let sidx = *ns;
+    * (so + sidx) = vo;
+    * (sl + sidx) = vl;
+    * (ctx + FE_CTX_VKIND + sidx) = si;
+    * (ctx + FE_CTX_VBASE + sidx) = dst;
+    * (ctx + FE_CTX_ARR + sidx) = 0;
+    * (ctx + FE_CTX_U8SL + sidx) = 0;
+    * (ctx + FE_CTX_ELEM + sidx) = 0;
+    * (ctx + FE_CTX_SW + sidx) = 0;
+    * (ctx + FE_CTX_U64W + sidx) = 0;
+    * ns += 1;
+    * pos = q + 1;
     return c;
 }
 
@@ -30425,6 +30774,19 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             continue;
         }
+        // **`let NAME = *PTR;` 的整结构体解引用读**：pointee 的类型决定 N 槽目标与
+        // 指针算术步长，不能让通用表达式通道只读第一格冒充整个聚合值。
+        if (is_let and cop == 0 and vl > 0 and not opt_ann) {
+            let dc = fe_struct_deref_let(code, c, src, pos, err, so, sl, ns, f_off, f_len,
+                f_start, f_np, nf, cs, cto, ctl, nc, ctx, vo, vl);
+            if (*err) {
+                return dc;
+            }
+            if (dc != usize_max()) {
+                c = dc;
+                continue;
+            }
+        }
         // **`let NAME = <结构体值表达式>;`**（M3-298）：裸结构体变量或结构体字段链
         // （`let x = o.inner;` / `let y = p.inner;`）。按 N 个槽整段拷贝并登记 VKIND，
         // 之后的字段访问/方法调用与普通结构体变量完全同形。
@@ -30907,6 +31269,33 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             if (fe_elem_ty_span(src, ann_o, ann_e, &mut eto, &mut etl)) {
                 *(ctx + FE_CTX_ETO + sym) = eto;
                 * (ctx + FE_CTX_ETL + sym) = etl;
+            } else {
+                // 本地指针声明也保留 pointee 类型：`*mut Tok` 的整结构体解引用读
+                // 与指针形参共用 ETO/ETL，不得只有形参才知道聚合布局。
+                var pto = ann_o;
+                ce_skip_ws(src, &mut pto);
+                if (ce_peek(src, pto) == 58) {
+                    pto += 1;
+                    ce_skip_ws(src, &mut pto);
+                }
+                if (ce_peek(src, pto) == 42) {
+                    pto += 1;
+                    ce_skip_ws(src, &mut pto);
+                    if (kw_at(src, pto, "mut")) {
+                        pto += 3;
+                    } else if (kw_at(src, pto, "const")) {
+                        pto += 5;
+                    }
+                    ce_skip_ws(src, &mut pto);
+                    var pte = ann_e;
+                    while (pte > pto and fe_is_space_byte(src[pte - 1])) {
+                        pte -= 1;
+                    }
+                    if (pte > pto) {
+                        *(ctx + FE_CTX_ETO + sym) = pto;
+                        * (ctx + FE_CTX_ETL + sym) = pte - pto;
+                    }
+                }
             }
             * ns += 1;
         } else if (opt_ann and *(ctx + FE_CTX_VKIND + sym) != FE_VK_OPTL) {
@@ -34290,7 +34679,15 @@ fn fe_unary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool,
         // `&EXPR` / `&mut EXPR`：**帧槽地址**（见文件里"裸指针（帧槽地址模型）"一节）。
         // 前缀 `&` 在这里没有歧义：中缀按位与是 fe_band 的事（`a & b`），`&&` 被 fe_band 拒绝。
         *pos += 1;
-        c = fe_addr_of(code, c, src, pos, err, so, sl, ns, ctx);
+        let ap = fe_addr_of_ptr_field(code, c, src, pos, err, so, sl, ns, ctx);
+        if (*err) {
+            return ap;
+        }
+        if (ap != usize_max()) {
+            c = ap;
+        } else {
+            c = fe_addr_of(code, c, src, pos, err, so, sl, ns, ctx);
+        }
     } else if (ce_peek(src, *pos) == 42) {
         // **堆指针字节读 `*(p + i)`**（M3-288）：元素宽度 1 字节，
         // 发 `movzx eax, byte [rcx+rax]`。自举必需（`std/selfelf.z` 读 `*(data + k)`）。
@@ -41644,12 +42041,13 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     // 与 lead 的 `other = o0q;` 同一个写法（`str` ← `str` 变量的整对拷已支持）。
                     var dep: str = "selfelf";
                     var depfull: str = "std.selfelf";
-                    if (dk != 0) {
+                    if (dk == 1) {
                         let depb: str = "selfpe";
                         dep = depb;
                         let depfb: str = "std.selfpe";
                         depfull = depfb;
                     }
+
                     dk += 1;
                     if (not fe_has_import(stext, depfull)) {
                         continue;
