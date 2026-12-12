@@ -17068,3 +17068,35 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 | `z` | `CT_MAX_FRAMES` 常量登记（`FE_MAX_CONSTS=512` 容量不足）|
 
 ⇒ 这三项是**后续切片** ✓ 本轮只交付 **`zast` 可用** ✓
+
+## 附 699：M3-324（2026-12-12）— **Z-only 收尾的三块地基**（静态槽固定面 / 字段上限 64 / 常量池 1024）
+
+### 一、本轮交付（`std/selfexpr.z`，+444/−105）
+
+- **`obs_rt.zrt_static_slot_get/set`**：16 个静态 qword 槽、越界返回 0、`set` 用 `xchg` 返回旧值 ✓
+- **`FE_MAX_FIELDS: 16 → 64`**（同步四张字段表与全部 `ctx` 偏移/断言）✓
+- **`FE_MAX_CONSTS: 512 → 1024`**（同步常量池布局）✓
+- 另补：字符串裸变量复制、整结构体解引用写入 ✓
+- **撤回**会破坏既有拒绝契约的 `CALL().field` 放行 ✓（宁可不优化 ✓）
+
+### 二、验收
+
+| 项 | 结果 |
+|---|---|
+| `z check std/selfexpr.z` | ok ✅ |
+| **自举三阶段定点** | FIXPOINT ✅ |
+| **自举验证** | 126 / 0 / 1 ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 四份探针 / fmt / docs / fib | 全 PASS / OK(424) / PASS / PASS(22) ✅ |
+
+### 三、**Z-only 全链的真实状态（诚实）**
+
+| 工具 | 状态 |
+|---|---|
+| `zself` | ✅ 自举定点 |
+| `zast` | ✅ 可由 `zself` 编出（附 698）|
+| `zdiag` / `z` | ✗ `std/selfint.z:28` 的 `si_at(toks,i).tag`（**结构体返回调用后的字段读取缺 sret 目标**）|
+| `zfmt` | ✗ `std/selffmt.z:374` 的复杂解引用字段读 `(*((*f).frames + …)).kind` |
+
+⇒ **本轮交付的是三块地基**（净能力 ✓），**不宣称 Z-only 全链已通** ✓
+**下一片**：`si_at(...).tag` 的 sret 目标 + `(*((*f).frames + …)).kind` 的复杂解引用读 ✓
