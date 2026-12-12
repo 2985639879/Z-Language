@@ -526,13 +526,13 @@ fn put64le(buf: *mut u8, off: usize, v: u64) -> void {
 /// 倍数即可保证每个 `call` 之前 rsp 仍 16 对齐。（类型直接给 u32：它只用于 `sub rsp,imm32`）
 /// 帧大小（字节）= 槽数 × 8。**必须与 FE_MAX_SLOTS 成对改**（槽模型靠它寻址）；
 /// 1024 槽 = 8192 字节。改小会让"槽号超过帧"的代码静默踩栈。
-const FE_FRAME: u32 = 24576;
+const FE_FRAME: u32 = 65536;
 
 /// 槽预算：槽 i 占 [rbp-8*(i+1)]，帧底部 16 字节留给 write_int 的十进制缓冲区，
 /// 因此 8*FE_MAX_SLOTS + 16 <= FE_FRAME（1920 + 16 <= 2048）。
 /// 单函数帧槽上限。自举实测：`ce_zero_usize() -> [256]usize` 这类**零数组助手**要 256 格，
 /// 旧的 240 差一点 —— M3-288 提到 **1024**（与 FE_FRAME 成对改）。
-const FE_MAX_SLOTS: usize = 3072;
+const FE_MAX_SLOTS: usize = 8192;
 /// 单函数机器码预算（字节）：`compile_fn_core` 的代码缓冲是 64 KiB，这里留 16 KiB 余量，
 /// 超过就显式 E0901（见 `fe_block` 逐语句的预算检查）。**不是**代码缓冲的真实尺寸。
 /// 单个函数的机器码预算，用同一块**全程序**代码缓冲（`FE_CODE_BUF` 字节）。
@@ -12952,6 +12952,37 @@ fn fe_defer_method_ok(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize,
 /// 判据只看形状：`<模块名>.<内置名>`（模块名不是本函数局部符号），或 `<已知函数>(`（返回 str）。
 fn fe_str_expr_probe(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, ns: usize, p:
     usize) -> bool {
+    if (p < @len(src) and src[p] == 34) {
+        return true;
+    }
+    if (p < @len(src) and src[p] == 40) {
+        var dp = p + 1;
+        ce_skip_ws(src, &mut dp);
+        if (ce_peek(src, dp) == 42) {
+            dp += 1;
+            ce_skip_ws(src, &mut dp);
+            let po = dp;
+            let pa = sx_scan_ident(src, dp);
+            dp = pa;
+            ce_skip_ws(src, &mut dp);
+            if (pa > po and ce_peek(src, dp) == 41) {
+                dp += 1;
+                ce_skip_ws(src, &mut dp);
+                if (ce_peek(src, dp) == 46) {
+                    dp += 1;
+                    ce_skip_ws(src, &mut dp);
+                    let fo = dp;
+                    let fa = sx_scan_ident(src, dp);
+                    let ps = fe_sym_find(so, sl, ns, src, po, pa - po);
+                    if (ps != usize_max() and fa > fo) {
+                        var psi: usize = 0;
+                        let pfi = fe_deref_field_typed(ctx, src, ps, fo, fa - fo, &mut psi);
+                        return pfi != usize_max() and fe_fld_is_str(ctx, src, psi, pfi);
+                    }
+                }
+            }
+        }
+    }
     let o = p;
     let e = sx_scan_ident(src, p);
     let ln = e - o;
@@ -13034,6 +13065,34 @@ fn fe_str_expr_probe(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, 
 /// `fe_str_expr` 通道里。
 fn fe_str_value_expr(ctx: *mut usize, src: str, so: *mut usize, sl: *mut usize, ns: usize, p:
     usize) -> bool {
+    if (p < @len(src) and src[p] == 40) {
+        var dp = p + 1;
+        ce_skip_ws(src, &mut dp);
+        if (ce_peek(src, dp) == 42) {
+            dp += 1;
+            ce_skip_ws(src, &mut dp);
+            let po = dp;
+            let pa = sx_scan_ident(src, dp);
+            dp = pa;
+            ce_skip_ws(src, &mut dp);
+            if (pa > po and ce_peek(src, dp) == 41) {
+                dp += 1;
+                ce_skip_ws(src, &mut dp);
+                if (ce_peek(src, dp) == 46) {
+                    dp += 1;
+                    ce_skip_ws(src, &mut dp);
+                    let fo = dp;
+                    let fa = sx_scan_ident(src, dp);
+                    let ps = fe_sym_find(so, sl, ns, src, po, pa - po);
+                    if (ps != usize_max() and fa > fo) {
+                        var psi: usize = 0;
+                        let pfi = fe_deref_field_typed(ctx, src, ps, fo, fa - fo, &mut psi);
+                        return pfi != usize_max() and fe_fld_is_str(ctx, src, psi, pfi);
+                    }
+                }
+            }
+        }
+    }
     if (p < @len(src) and src[p] == 34) {
         return true;
     }
@@ -13088,6 +13147,53 @@ fn fe_str_expr(code: *mut u8, c0: usize, cend: *mut usize, src: str, pos: *mut u
         c = cg_st_imm_q(code, c, sb + 1, dl as u32); // len → len 槽
         * cend = c;
         return sb;
+    }
+    // `(*P).str_field`：与 `NAME.field`（引用形参）一样是两槽值，但接收者是
+    // 显式解引用。按 P 的 pointee 类型定位字段并读出 ptr/len，不能落进单槽 fe_primary。
+    if (ce_peek(src, *pos) == 40) {
+        var dp = *pos + 1;
+        ce_skip_ws(src, &mut dp);
+        if (ce_peek(src, dp) == 42) {
+            dp += 1;
+            ce_skip_ws(src, &mut dp);
+            let dpo = dp;
+            let dpa = sx_scan_ident(src, dp);
+            dp = dpa;
+            ce_skip_ws(src, &mut dp);
+            if (dpa > dpo and ce_peek(src, dp) == 41) {
+                dp += 1;
+                ce_skip_ws(src, &mut dp);
+                if (ce_peek(src, dp) == 46) {
+                    dp += 1;
+                    ce_skip_ws(src, &mut dp);
+                    let dfo = dp;
+                    let dfa = sx_scan_ident(src, dp);
+                    let dsym = fe_sym_find(so, sl, *ns, src, dpo, dpa - dpo);
+                    if (dsym != usize_max() and dfa > dfo) {
+                        var dsi: usize = 0;
+                        let dfi = fe_deref_field_typed(ctx, src, dsym, dfo, dfa - dfo, &mut dsi);
+                        if (dfi != usize_max() and fe_fld_is_str(ctx, src, dsi, dfi)) {
+                            let doff = fe_fld_slot(ctx, src, dsi, dfi);
+                            let dsb = cg_slot_take(ctx, 2);
+                            if (dsb == usize_max()) {
+                                *err = true;
+                                return usize_max();
+                            }
+                            var dc = cg_ld_rax(code, c0, *(ctx + FE_CTX_VBASE + dsym));
+                            dc = cg_mem32(code, dc, 0x48, 0x8b, 2, 0, (4294967296 - ((doff + 1)
+                                * 8)) as u32);
+                            dc = cg_fslot(code, dc, 0x48, 0x89, 2, dsb + 1);
+                            dc = cg_mem32(code, dc, 0x48, 0x8b, 0, 0, (4294967296 - (doff * 8))
+                                as u32);
+                            dc = cg_st_rax(code, dc, dsb);
+                            * pos = dfa;
+                            * cend = dc;
+                            return dsb;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (sc_tk_start(src, *pos)) {
         let vo = *pos;
@@ -13817,7 +13923,7 @@ fn fe_text_strarg(code: *mut u8, c0: usize, src: str, pos: *mut usize, slot: usi
             iscall = ma < @len(src) and src[ma] == 40;
         }
     }
-    if (iscall) {
+    if (iscall or fe_str_expr_probe(ctx, src, so, sl, *ns, *pos)) {
         var cend = c0;
         let sbase = fe_str_expr(code, c, &mut cend, src, pos, err, so, sl, ns, f_off, f_len,
             f_start, f_np, nf, cs, cto, ctl, nc, ctx);
@@ -16242,6 +16348,33 @@ fn fe_addr_of(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
         * err = true;
         return c;
     }
+    if (vk == FE_VK_SLICE or vk == FE_VK_STRLIT) {
+        // `&mut s[0]` / `&s[N]`：字符串和 []u8 的首槽保存的是**元素缓冲地址**，
+        // 所以取元素地址应装载 ptr 再加字节下标；拒绝的是 `&s` 整体（ptr 槽的地址），
+        // 不是这个完全可确定的元素左值。
+        var sq = *pos;
+        ce_skip_ws(src, &mut sq);
+        if (ce_peek(src, sq) == 91) {
+            sq += 1;
+            ce_skip_ws(src, &mut sq);
+            var sn: usize = 0;
+            var snd: usize = 0;
+            sq = fe_count_scan(src, sq, FE_MAX_SLOTS * 8, &mut sn, &mut snd);
+            ce_skip_ws(src, &mut sq);
+            if (snd > 0 and sn <= FE_MAX_SLOTS * 8 and ce_peek(src, sq) == 93) {
+                sq += 1;
+                * pos = sq;
+                c = cg_ld_rax(code, c, *(ctx + FE_CTX_VBASE + sym));
+                if (sn > 0) {
+                    *(code + c) = 0x48; // add rax, byte_index
+                    * (code + c + 1) = 0x05;
+                    put32le(code, c + 2, sn as u32);
+                    c += 6;
+                }
+                return c;
+            }
+        }
+    }
     if (vk == FE_VK_SLICE or vk == FE_VK_STRLIT or vk == FE_VK_ERRV or vk == FE_VK_ENUMV or vk
         == FE_VK_OPTL) {
         fe_diag("selfexpr", "error[E0901]: 对切片/字符串/错误值/枚举值/可空值取地址（`&", src, no, nl,
@@ -16985,12 +17118,10 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         // 元素宽度只接 **1 字节**（`[*]u8` / `*mut u8` 字段；tls13/x509 的缓冲都是它），
         // 其它宽度具名拒绝，绝不按 8 字节一格去猜堆缓冲的地址。
         // 写法是 `* ( ( *P ).f + i )`：外层 `(` 之后还有一层 `(`，先探到 `(*P)` 的 `*`。
-        if (ce_peek(src, cq) == 40) {
+        while (ce_peek(src, cq) == 40) {
             var cqn = cq + 1;
             ce_skip_ws(src, &mut cqn);
-            if (ce_peek(src, cqn) == 42) {
-                cq = cqn;
-            }
+            cq = cqn;
         }
         if (ce_peek(src, cq) == 42) {
             cq += 1;
@@ -17068,7 +17199,11 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             while (bee > beo and fe_is_space_byte(src[bee - 1])) {
                 bee -= 1;
             }
-            if (not fe_slice_is(src, beo, bee - beo, "u8")) {
+            let field_to = *(ctx + FE_CTX_FLD_TO + bsi * FE_MAX_FIELDS + bfi);
+            let field_tl = *(ctx + FE_CTX_FLD_TL + bsi * FE_MAX_FIELDS + bfi);
+            let field_agg_si = fe_ty_text_pointee_struct(ctx, src, field_to, field_to + field_tl);
+            let field_pw = fe_ty_width(src, beo, bee - beo);
+            if (field_pw == 0 and field_agg_si == usize_max()) {
                 fe_diag("selfexpr", "error[E0901]: `*((*P).", src, bfo, bfl,
                     " + i) = v`：本后端目前只接**字节指针**字段（`[*]u8` / `*mut u8`，元素宽度 1）；其它宽度的堆写请改用本地指针形参的 `*(p + i) = v;`");
                 * err = true;
@@ -17107,7 +17242,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
                 c3 = cg_st_rax(code, c3, bs3 + 1);
             }
             ce_skip_ws(src, &mut cq);
-            if (ce_peek(src, cq) == 41) {
+            while (ce_peek(src, cq) == 41) {
                 cq += 1;
                 ce_skip_ws(src, &mut cq);
             }
@@ -17119,17 +17254,136 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             }
             cq += 1;
             ce_skip_ws(src, &mut cq);
+            if (field_agg_si != usize_max()) {
+                let fan = *(ctx + FE_CTX_ST_NF + field_agg_si);
+                let faddr = cg_slot_take(ctx, 1);
+                if (faddr == usize_max() or fan == 0) {
+                    *err = true;
+                    return c3;
+                }
+                // 完整地址 = 字段指针 + 下标 * sizeof(struct)。字段指针与下标已分别
+                // 保存在 bs3/bs3+1，先把地址保存，物化右值时就不会被表达式覆盖。
+                c3 = cg_ld_rax(code, c3, bs3);
+                c3 = cg_ld_q_cx(code, c3, bs3 + 1);
+                if (fan != 1) {
+                    *(code + c3) = 0x48; // imul rcx,rcx,ST_NF
+                    * (code + c3 + 1) = 0x69;
+                    * (code + c3 + 2) = 0xc9;
+                    put32le(code, c3 + 3, fan as u32);
+                    c3 += 7;
+                }
+                * (code + c3) = 0x48; // lea rax,[rax+rcx*8]
+                * (code + c3 + 1) = 0x8d;
+                * (code + c3 + 2) = 0x04;
+                * (code + c3 + 3) = 0xc8;
+                c3 += 4;
+                c3 = cg_st_rax(code, c3, faddr);
+                let rvo = cq;
+                let rva = sx_scan_ident(src, cq);
+                var rvq = rva;
+                ce_skip_ws(src, &mut rvq);
+                var source_base: usize = usize_max();
+                if (rva > rvo and ce_peek(src, rvq) == 123) {
+                    let literal_si = fe_ctx_find_struct(ctx, src, rvo, rva - rvo);
+                    if (literal_si != field_agg_si) {
+                        fe_diag("selfexpr", "error[E0901]: 指针字段聚合写的字面量类型与 pointee 不一致", src, rvo,
+                            rva - rvo, "");
+                        * err = true;
+                        return c3;
+                    }
+                    source_base = cg_slot_take(ctx, fan);
+                    if (source_base == usize_max()) {
+                        *err = true;
+                        return c3;
+                    }
+                    c3 = fe_struct_lit_fill(code, c3, src, &mut cq, err, so, sl, ns, f_off,
+                        f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx, field_agg_si, source_base,
+                        0);
+                    if (*err) {
+                        return c3;
+                    }
+                } else {
+                    let rsym = fe_sym_find(so, sl, *ns, src, rvo, rva - rvo);
+                    if (rsym == usize_max() or *(ctx + FE_CTX_VKIND + rsym) != field_agg_si or *(
+                        ctx + FE_CTX_ARR + rsym) != 0) {
+                        fe_diag("selfexpr", "error[E0901]: 指针字段聚合写的右值必须是同类型 struct 字面量或变量", src,
+                            rvo, rva - rvo, "");
+                        * err = true;
+                        return c3;
+                    }
+                    source_base = *(ctx + FE_CTX_VBASE + rsym);
+                    cq = rva;
+                }
+                var fak: usize = 0;
+                while (fak < fan) {
+                    c3 = cg_ld_q(code, c3, source_base + fak);
+                    c3 = cg_ld_q_cx(code, c3, faddr);
+                    c3 = cg_mem32(code, c3, 0x48, 0x89, 0, 1, (fak * 8) as u32);
+                    fak += 1;
+                }
+                ce_skip_ws(src, &mut cq);
+                if (ce_peek(src, cq) != 59) {
+                    fe_diag("selfexpr", "error[E0901]: 指针字段聚合写之后缺少 `;`", src, cq, 1, "");
+                    * err = true;
+                    return c3;
+                }
+                cq += 1;
+                * pos = cq;
+                if (not cg_slot_mark(ctx, bs3)) {
+                    *err = true;
+                    return c3;
+                }
+                return c3;
+            }
             c3 = fe_ptr_value(code, c3, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start,
                 f_np, nf, cs, cto, ctl, nc, depth, done, rj, nrj, data, ctx);
             if (*err) {
                 return c3;
             }
             c3 = cg_ld_q_cx(code, c3, bs3); // rcx = 基址
-            c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bs3 + 1); // rdx = 下标（字节）
-            * (code + c3) = 0x88; // mov [rcx+rdx],al
-            * (code + (c3 + 1)) = 0x04;
-            * (code + (c3 + 2)) = 0x11;
-            c3 += 3;
+            c3 = cg_fslot(code, c3, 0x48, 0x8b, 2, bs3 + 1); // rdx = 下标
+            if (field_pw == 2) {
+                *(code + c3) = 0x48; // shl rdx,1
+                * (code + c3 + 1) = 0xc1;
+                * (code + c3 + 2) = 0xe2;
+                * (code + c3 + 3) = 1;
+                c3 += 4;
+            } else if (field_pw == 4) {
+                *(code + c3) = 0x48; // shl rdx,2
+                * (code + c3 + 1) = 0xc1;
+                * (code + c3 + 2) = 0xe2;
+                * (code + c3 + 3) = 2;
+                c3 += 4;
+            } else if (field_pw == 8) {
+                *(code + c3) = 0x48; // shl rdx,3
+                * (code + c3 + 1) = 0xc1;
+                * (code + c3 + 2) = 0xe2;
+                * (code + c3 + 3) = 3;
+                c3 += 4;
+            }
+            if (field_pw == 2) {
+                *(code + c3) = 0x66; // mov [rcx+rdx],ax
+                * (code + c3 + 1) = 0x89;
+                * (code + c3 + 2) = 0x04;
+                * (code + c3 + 3) = 0x11;
+                c3 += 4;
+            } else if (field_pw == 4) {
+                *(code + c3) = 0x89; // mov [rcx+rdx],eax
+                * (code + c3 + 1) = 0x04;
+                * (code + c3 + 2) = 0x11;
+                c3 += 3;
+            } else if (field_pw == 8) {
+                *(code + c3) = 0x48; // mov [rcx+rdx],rax
+                * (code + c3 + 1) = 0x89;
+                * (code + c3 + 2) = 0x04;
+                * (code + c3 + 3) = 0x11;
+                c3 += 4;
+            } else {
+                *(code + c3) = 0x88; // mov [rcx+rdx],al
+                * (code + c3 + 1) = 0x04;
+                * (code + c3 + 2) = 0x11;
+                c3 += 3;
+            }
             ce_skip_ws(src, &mut cq);
             if (ce_peek(src, cq) == 59) {
                 cq += 1;
@@ -17328,15 +17582,18 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             }
         }
         ce_skip_ws(src, &mut cq);
-        if (ce_peek(src, cq) != 61) {
-            // **静默点（M3-288 自查）**：`(*P)[i] …` / `(*P).f …` 之后必须是 `=`；
-            // 复合赋值（`(*P).f += 1`）在这条路径上还没有接两格，先点名。
-            fe_diag("selfexpr", "error[E0901]: `(*P)…` 之后不是 `=`: ", src, cq, 8,
-                "：--cc=self 的 `(*P)[i] = v;` / `(*P).f = v;` 只支持**普通赋值**（`*P += v;` 支持，`(*P).f += v;` 还没接）");
+        if (ce_peek(src, cq) == 61) {
+            cq += 1;
+        } else if ((ce_peek(src, cq) == 43 or ce_peek(src, cq) == 45 or ce_peek(src, cq) == 42
+            or ce_peek(src, cq) == 47 or ce_peek(src, cq) == 37) and ce_peek(src, cq + 1) == 61) {
+            pcop = ce_peek(src, cq);
+            cq += 2;
+        } else {
+            fe_diag("selfexpr", "error[E0901]: `(*P)…` 之后不是赋值运算符: ", src, cq, 8,
+                "：支持 `=` 与标量的 `+=` / `-=` / `*=` / `/=` / `%=`");
             * err = true;
             return c;
         }
-        cq += 1;
         ce_skip_ws(src, &mut cq);
         let aslot = cg_slot_take(ctx, 1);
         if (aslot == usize_max()) {
@@ -17383,6 +17640,13 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
             cto, ctl, nc, ctx);
         if (*err) {
             return c;
+        }
+        if (pcop != 0) {
+            c = cg_b3(code, c, 0x48, 0x89, 0xc2); // rhs → rdx
+            c = cg_ld_q_cx(code, c, aslot);
+            c = cg_b3(code, c, 0x48, 0x8b, 0x09); // old value → rcx
+            c = cg_b3(code, c, 0x48, 0x89, 0xd0); // rhs → rax
+            c = fe_emit_binop(code, c, pcop);
         }
         c = cg_ld_q_cx(code, c, aslot); // mov rcx,[rbp-地址槽]
         if (u8p2) {
@@ -17496,7 +17760,7 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         }
         ce_skip_ws(src, &mut q3);
         // `)` 可省：`*p = v`（下标当 0 处理）与 `*(p + i) = v` 两种形态都接受
-        if (ce_peek(src, q3) == 41) {
+        while (ce_peek(src, q3) == 41) {
             q3 += 1;
             ce_skip_ws(src, &mut q3);
         }
@@ -17759,8 +18023,8 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         }
         ce_skip_ws(src, &mut cq);
     }
-    if (ce_peek(src, cq) == 41) {
-        cq += 1; // `)`（带括号的形态）
+    while (ce_peek(src, cq) == 41) {
+        cq += 1; // `)`（地址表达式可以有多余但合法的外层括号）
         ce_skip_ws(src, &mut cq);
     }
     if (ce_peek(src, cq) == 61) {
@@ -17777,6 +18041,85 @@ fn fe_ptr_store(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut b
         return c;
     }
     ce_skip_ws(src, &mut cq);
+    // `*((out + i)) = Tok { … };`：pointee 是聚合时不能走下面的单槽 fe_expr。
+    // 先用真实 struct 布局物化到临时槽，再按 field-slot 前缀和逐槽写穿；`out+i` 的
+    // 元素步长是 ST_NF*8，而不是标量指针的 8。这样 `Tok`（5 槽）不会覆盖相邻 token。
+    let eto_p = *(ctx + FE_CTX_ETO + psym2);
+    let etl_p = *(ctx + FE_CTX_ETL + psym2);
+    let pointee_si = fe_ty_text_pointee_struct(ctx, src, eto_p, eto_p + etl_p);
+    var rhs_si: usize = usize_max();
+    var rhs_name_end: usize = cq;
+    if (pcop == 0 and cq < @len(src) and sc_tk_start(src, cq)) {
+        rhs_name_end = sx_scan_ident(src, cq);
+        var rhs_open = rhs_name_end;
+        ce_skip_ws(src, &mut rhs_open);
+        if (rhs_open < @len(src) and src[rhs_open] == 123) {
+            rhs_si = fe_ctx_find_struct(ctx, src, cq, rhs_name_end - cq);
+        }
+    }
+    if (rhs_si != usize_max()) {
+        if (pointee_si == usize_max() or pointee_si != rhs_si or *(ctx + FE_CTX_ENUMS + rhs_si)
+            != 0) {
+            fe_diag("selfexpr", "error[E0901]: 聚合解引用写的右值类型与指针 pointee 不一致", src, cq,
+                rhs_name_end - cq, "：必须是从指针形参类型可确定的同一个非 enum struct，绝不按字段名猜布局");
+            * err = true;
+            return c;
+        }
+        let agg_n = *(ctx + FE_CTX_ST_NF + rhs_si);
+        let addr_slot = cg_slot_take(ctx, 1);
+        let agg_base = cg_slot_take(ctx, agg_n);
+        if (addr_slot == usize_max() or agg_base == usize_max() or agg_n == 0) {
+            *err = true;
+            return c;
+        }
+        c = cg_ld_rax(code, c, pbase);
+        if (off > 0) {
+            *(code + c) = 0x48; // add rax, element_index * ST_NF * 8
+            * (code + c + 1) = 0x05;
+            put32le(code, c + 2, ((off * agg_n * 8) as i64) as u32);
+            c += 6;
+        } else if (islot != usize_max()) {
+            c = cg_ld_q_cx(code, c, islot);
+            if (agg_n != 1) {
+                *(code + c) = 0x48; // imul rcx,rcx,ST_NF
+                * (code + c + 1) = 0x69;
+                * (code + c + 2) = 0xc9;
+                put32le(code, c + 3, agg_n as u32);
+                c += 7;
+            }
+            * (code + c) = 0x48; // lea rax,[rax+rcx*8]
+            * (code + c + 1) = 0x8d;
+            * (code + c + 2) = 0x04;
+            * (code + c + 3) = 0xc8;
+            c += 4;
+        }
+        c = cg_st_rax(code, c, addr_slot);
+        c = fe_struct_lit_fill(code, c, src, &mut cq, err, so, sl, ns, f_off, f_len, f_start,
+            f_np, nf, cs, cto, ctl, nc, ctx, rhs_si, agg_base, 0);
+        if (*err) {
+            return c;
+        }
+        var ak: usize = 0;
+        while (ak < agg_n) {
+            c = cg_ld_q(code, c, agg_base + ak);
+            c = cg_ld_q_cx(code, c, addr_slot);
+            c = cg_mem32(code, c, 0x48, 0x89, 0, 1, (ak * 8) as u32);
+            ak += 1;
+        }
+        ce_skip_ws(src, &mut cq);
+        if (ce_peek(src, cq) != 59) {
+            fe_diag("selfexpr", "error[E0901]: 聚合解引用写之后必须是 `;`", src, cq, 1, "");
+            * err = true;
+            return c;
+        }
+        cq += 1;
+        * pos = cq;
+        if (not cg_slot_mark(ctx, addr_slot)) {
+            *err = true;
+            return c;
+        }
+        return c;
+    }
     let aslot2 = cg_slot_take(ctx, 1);
     if (aslot2 == usize_max()) {
         *err = true;
@@ -21707,7 +22050,7 @@ fn fe_struct_deref_let(code: *mut u8, c0: usize, src: str, pos: *mut usize, err:
     var k: usize = 0;
     while (k < nsl) {
         c = cg_ld_rax(code, c, tmp);
-        c = cg_mem32(code, c, 0x48, 0x8b, 0, 0, (4294967296 - (k * 8)) as u32);
+        c = cg_mem32(code, c, 0x48, 0x8b, 0, 0, (k * 8) as u32);
         c = cg_store_slot(code, c, dst + k);
         k += 1;
     }
@@ -28375,6 +28718,88 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             * pos = save3;
         }
+        // NAME.FIELD <op>= expr：结构体值与 &T 引用形参的单槽标量字段。
+        // 与普通字段赋值共用 fe_fld_slot；str/嵌套聚合绝不按一格读改写。
+        if (fe_kw_decl(src, *pos) == 0) {
+            let fcs = *pos;
+            let fcv = *pos;
+            * pos = sx_scan_ident(src, *pos);
+            let fcl = *pos - fcv;
+            ce_skip_ws(src, pos);
+            if (fcl > 0 and ce_peek(src, *pos) == 46) {
+                *pos += 1;
+                ce_skip_ws(src, pos);
+                let fco = *pos;
+                * pos = sx_scan_ident(src, *pos);
+                let fcfl = *pos - fco;
+                ce_skip_ws(src, pos);
+                let fcop = ce_peek(src, *pos);
+                if (fcfl > 0 and (fcop == 43 or fcop == 45 or fcop == 42 or fcop == 47 or fcop
+                    == 37) and ce_peek(src, *pos + 1) == 61) {
+                    let fcsym = fe_sym_find(so, sl, *ns, src, fcv, fcl);
+                    if (fcsym == usize_max()) {
+                        *err = true;
+                        return c;
+                    }
+                    let fcvk = *(ctx + FE_CTX_VKIND + fcsym);
+                    var fcsi: usize = usize_max();
+                    var fcisref = false;
+                    if (fcvk == FE_VK_REF) {
+                        let sr = *(ctx + FE_CTX_ELEM + fcsym);
+                        if (sr > 0) {
+                            fcsi = sr - 1;
+                            fcisref = true;
+                        }
+                    } else if (fcvk < FE_MAX_STRUCTS and *(ctx + FE_CTX_ENUMS + fcvk) == 0) {
+                        fcsi = fcvk;
+                    }
+                    let fcfi = if (fcsi == usize_max()) {
+                        usize_max()
+                    } else {
+                        fe_ctx_find_field(ctx, fcsi, src, fco, fcfl)
+                    };
+                    if (fcfi == usize_max() or fe_fld_is_str(ctx, src, fcsi, fcfi) or
+                        fe_fld_ty_struct(ctx, src, fcsi, fcfi) != usize_max() or fe_fld_arr_len(ctx,
+                        src, fcsi, fcfi) > 0) {
+                        fe_diag("selfexpr", "error[E0901]: 字段复合赋值只支持单槽标量字段", src, fco, fcfl,
+                            "：str、数组与嵌套结构体必须逐字段/逐槽赋值");
+                        * err = true;
+                        return c;
+                    }
+                    let fcoff = fe_fld_slot(ctx, src, fcsi, fcfi);
+                    * pos += 2;
+                    ce_skip_ws(src, pos);
+                    c = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
+                        nf, cs, cto, ctl, nc, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    c = cg_b3(code, c, 0x48, 0x89, 0xc2); // rhs → rdx
+                    if (fcisref) {
+                        c = cg_ld_q_cx(code, c, *(ctx + FE_CTX_VBASE + fcsym));
+                        c = cg_mem32(code, c, 0x48, 0x8b, 1, 1, (4294967296 - (fcoff * 8)) as
+                            u32);
+                    } else {
+                        c = cg_ld_q_cx(code, c, *(ctx + FE_CTX_VBASE + fcsym) + fcoff);
+                    }
+                    c = cg_b3(code, c, 0x48, 0x89, 0xd0); // rhs → rax，旧值在 rcx
+                    c = fe_emit_binop(code, c, fcop);
+                    if (fcisref) {
+                        c = cg_ld_q_cx(code, c, *(ctx + FE_CTX_VBASE + fcsym));
+                        c = cg_mem32(code, c, 0x48, 0x89, 0, 1, (4294967296 - (fcoff * 8)) as
+                            u32);
+                    } else {
+                        c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + fcsym) + fcoff);
+                    }
+                    ce_skip_ws(src, pos);
+                    if (ce_peek(src, *pos) == 59) {
+                        *pos += 1;
+                    }
+                    continue;
+                }
+            }
+            * pos = fcs;
+        }
         // NAME . FIELD = expr ;  （结构体字段赋值）
         if (fe_kw_decl(src, *pos) == 0) {
             let save2 = *pos;
@@ -30580,7 +31005,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         // 就是整个 catch 表达式的值。只在 handler 块的深度上开放（FE_CTX_TAILD），
         // 且 `let …` 不参与（`let` 后面没有 `=` 是错误，不是尾表达式）。
         if (not is_let and *(ctx + FE_CTX_TAILK) != usize_max() and *(ctx + FE_CTX_TAILD) ==
-            depth and (vl == 0 or not fe_is_assign_assign(src, *pos))) {
+            depth and (vl == 0 or not fe_ptr_assign_op_at(src, *pos))) {
             *pos = gstart;
             let ctail = fe_expr(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
                 nf, cs, cto, ctl, nc, ctx);
@@ -30823,6 +31248,31 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     * pos = sq + 1;
                     continue;
                 }
+            }
+        }
+        // 已有字符串变量的两槽赋值：`s = text_at(...);` / `s = a.field;`。
+        // 与声明绑定使用同一 fe_str_expr；先物化，再把 ptr/len 整对写入目标，避免
+        // 通用 fe_expr 在看到调用时因没有 FE_CTX_SPEND 而拒绝。
+        if (not is_let and cop == 0 and vl > 0 and fe_str_expr_probe(ctx, src, so, sl, *ns, *pos)) {
+            let ssym = fe_sym_find(so, sl, *ns, src, vo, vl);
+            if (ssym != usize_max() and *(ctx + FE_CTX_VKIND + ssym) == FE_VK_STRLIT) {
+                var ssce: usize = 0;
+                let ssrc = fe_str_expr(code, c, &mut ssce, src, pos, err, so, sl, ns, f_off,
+                    f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
+                if (*err) {
+                    return ssce;
+                }
+                c = ssce;
+                let sdst = *(ctx + FE_CTX_VBASE + ssym);
+                c = cg_ld_q(code, c, ssrc);
+                c = cg_store_slot(code, c, sdst);
+                c = cg_ld_q(code, c, ssrc + 1);
+                c = cg_store_slot(code, c, sdst + 1);
+                ce_skip_ws(src, pos);
+                if (ce_peek(src, *pos) == 59) {
+                    *pos += 1;
+                }
+                continue;
             }
         }
         let wstart = *pos; // 初始化式起点（判"裸大字面量绑定"用，见 FE_CTX_U64W）
@@ -31223,7 +31673,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
         var sym_new: bool = false;
-        if (sym == usize_max()) {
+        if (is_let or sym == usize_max()) {
             if (not is_let or fe_sym_full(*ns)) {
                 *err = true;
                 return c;
@@ -31398,7 +31848,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             let b_opt = *(ctx + FE_CTX_VBASE + sym);
             c = cg_store_slot(code, c, b_opt + 1);
             c = cg_st_imm_q(code, c, b_opt, 1);
-        } else if (*(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT) {
+        } else if (not is_let and *(ctx + FE_CTX_VKIND + sym) == FE_VK_STRLIT) {
             // **字符串值赋值 `w = v;`（M3-288）**：字符串是**两格**（ptr + len），而这里原来
             // 只 `cg_store_slot(rax)` 一格 —— 只存 ptr、长度留在旧值上。实测症状：
             // `let v = "abcdef"; var w = ""; w = v;` 之后 `@len(w)` 打 `0`（参考 `6`）⇒ **静默错值**。
@@ -36842,7 +37292,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 len_call = lcl > 0 and lcq < @len(src) and src[lcq] == 40 and fe_fn_ret_str1(ctx,
                     src, lco, lcl) != 0;
             }
-            if (len_call) {
+            if (len_call or fe_str_expr_probe(ctx, src, so, sl, *ns, *pos)) {
                 var lce: usize = 0;
                 let lb = fe_str_expr(code, c0, &mut lce, src, pos, err, so, sl, ns, f_off, f_len,
                     f_start, f_np, nf, cs, cto, ctl, nc, ctx);
@@ -39838,12 +40288,12 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // `=` 落在操作数位置：几乎总是 `==` 少写了一个（或赋值写进了值位置）——
             // 这条曾经是"表达式起点 =" 的裸消息，看不出是哪种构造。
             if (ce_peek(src, *pos) == 61) {
-                fe_diag("selfexpr", "error[E0901]: 操作数位置出现了 `=`: ", src, *pos, 2,
+                fe_diag("selfexpr", "error[E0901]: 操作数位置出现了 `=`: ", src, *pos, 24,
                     "：--cc=self 的赋值只作为**独立语句**（`x = v;`）；这里要么是把 `==` 写成了 `=`，要么是把赋值写进了值/尾值位置，要么是 `!=`/`<=`/`>=` 被拆开了");
                 * err = true;
                 return c0;
             }
-            fe_diag("selfexpr", "error[E0901]: 表达式起点 ", src, *pos, 1,
+            fe_diag("selfexpr", "error[E0901]: 表达式起点 ", src, *pos, 24,
                 " 在 --cc=self 没有产生式（只认 数字 / 字符串 / 标识符 / `@len` / `(` / `-` / `not` / `&` / `*` / `unsafe { … }` / `comptime`）");
         }
         * err = true;
@@ -39943,14 +40393,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
 
 /// 一次编译最多接受几个 `import`（每个 import 对应一个模块文件）。
 /// 一条源码里允许的 `import` 条数上限（物理容量 16，见 `fe16()`）。
-///
-/// **历史（两次实测，值得留档）**：M3-238 把 4 抬到 8 时，`tests/cases/stdlib_api.z` 变成
-/// **零诊断失败**（差分工具报 `refused-unnamed 1`），所以当时回退到 4 并写下"先点名再抬"。
-/// M3-239 用二分法找到那条零诊断路径（`let f = text.index_of(...) orelse 0;` —— 两槽绑定
-/// 分支吃掉分号就 `continue`）并给它加了具名 E0901；**现在再抬到 8 是安全的**：
-/// 同一个程序的拒绝变成具名的（先命中 `text.*` 形态、再命中 `mem.arena_init` 的固定面），
-/// `refused-unnamed` 保持 0。于是本常量按物理容量的 1/2 取值。
-const FE_MAX_IMPORTS: usize = 8;
+/// Z 版统一 CLI 自身有 10 条直接 import；前端模块的传递依赖在递归合并时去重，
+/// 因此可以直接使用 `fe16()` 的完整物理容量，而不是在 8 处具名拒绝合法的 `selfhost/z.z`。
+const FE_MAX_IMPORTS: usize = 16;
 /// 合并后的源码上限（字节）：主文件 + 所有被导入模块必须装得下。
 /// 合并后源码缓冲区上限。自举实测：`std/selfexpr.z` **1,182,128 字节**（1.13 MiB），
 /// 旧的 64 KiB 差 18 倍 —— M3-288 提到 **4 MiB**（留出合并 std/* 的余量）。
@@ -40906,6 +41351,18 @@ fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
             }
             continue;
         }
+        if (ch == 64 and i + 6 <= @len(text) and fe_slice_is(text, i, 6, "@alloc")) {
+            let alloc_name: str = "mem.heap_alloc";
+            tot = fe_pb_push(buf, tot, alloc_name, 0, @len(alloc_name));
+            i += 6;
+            continue;
+        }
+        if (ch == 64 and i + 5 <= @len(text) and fe_slice_is(text, i, 5, "@free")) {
+            let free_name: str = "mem.heap_free";
+            tot = fe_pb_push(buf, tot, free_name, 0, @len(free_name));
+            i += 5;
+            continue;
+        }
         var at_bound: bool = i == 0;
         if (i > 0) {
             let pc = text[i - 1];
@@ -40917,17 +41374,40 @@ fn fe_pb_push_dq(buf: *mut u8, tot0: usize, text: str, name: str) -> usize {
             i += nl + 1; // 去掉 `name.`
             continue;
         }
-        // **自举三件套的限定符互引**：`std/selfexpr.z` 的正文里会调 `selfelf.emit_prog(…)` /
-        // `selfpe.wrap_pe_code(…)`，所以合并**任何**一个自举模块时都要把三个前缀都剥掉。
+        // **自举模块的限定符互引**：三件套之外，Z 前端模块也互相引用
+        // `selflex.tag_id(…)` / `selfdiag.begin(…)` / `selfint.integer_ranges(…)` 等。
+        // 真源码递归合并后只有一张裸名符号表，所以函数调用、常量与类型名的模块前缀
+        // 都必须在文本合并边界剥掉；字符串字面量上面已整段照抄，不会被误改。
         if (at_bound) {
             var dq: usize = 0;
-            while (dq < 2) {
+            while (dq < 9) {
                 // `str` 变量 = **字面量** 还没通道（变量→变量是支持的），所以先把
                 // 两个字面量各自绑成变量，再用变量赋值选一个。
                 let o0q: str = "selfelf";
                 var other: str = "selfpe";
                 if (dq == 0) {
                     other = o0q;
+                } else if (dq == 2) {
+                    let dq2: str = "selflex";
+                    other = dq2;
+                } else if (dq == 3) {
+                    let dq3: str = "selfparse";
+                    other = dq3;
+                } else if (dq == 4) {
+                    let dq4: str = "selfcheck";
+                    other = dq4;
+                } else if (dq == 5) {
+                    let dq5: str = "selffmt";
+                    other = dq5;
+                } else if (dq == 6) {
+                    let dq6: str = "selflint";
+                    other = dq6;
+                } else if (dq == 7) {
+                    let dq7: str = "selfdiag";
+                    other = dq7;
+                } else if (dq == 8) {
+                    let dq8: str = "selfint";
+                    other = dq8;
                 }
                 dq += 1;
                 let ol = @len(other);
@@ -41517,6 +41997,611 @@ fn fe_x509_source(input_path: str, ok: *mut bool) -> str {
     return obs_rt.zrt_str_make(out, olen);
 }
 
+/// Z 前端真源码模块的稳定序号（递归合并与去重共用，不依赖 import 出现顺序）。
+fn fe_frontend_name(i: usize) -> str {
+    if (i == 0) {
+        return "selflex";
+    }
+    if (i == 1) {
+        return "selfparse";
+    }
+    if (i == 2) {
+        return "selfcheck";
+    }
+    if (i == 3) {
+        return "selffmt";
+    }
+    if (i == 4) {
+        return "selflint";
+    }
+    if (i == 5) {
+        return "selfdiag";
+    }
+    return "selfint";
+}
+
+fn fe_frontend_full_name(i: usize) -> str {
+    if (i == 0) {
+        return "std.selflex";
+    }
+    if (i == 1) {
+        return "std.selfparse";
+    }
+    if (i == 2) {
+        return "std.selfcheck";
+    }
+    if (i == 3) {
+        return "std.selffmt";
+    }
+    if (i == 4) {
+        return "std.selflint";
+    }
+    if (i == 5) {
+        return "std.selfdiag";
+    }
+    return "std.selfint";
+}
+
+fn fe_frontend_index(name: str) -> usize {
+    var i: usize = 0;
+    while (i < 7) {
+        let candidate = fe_frontend_name(i);
+        if (fe_slice_is(name, 0, @len(name), candidate)) {
+            return i;
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+fn fe_pb_push_usize(out: *mut u8, n0: usize, value: usize) -> usize {
+    var raw = mem.heap_alloc(32) catch |e| {
+        return n0;
+    };
+    let digits: *mut u8 = raw as *mut u8;
+    var n = value;
+    var count: usize = 0;
+    if (n == 0) {
+        *digits = 48;
+        count = 1;
+    }
+    while (n > 0) {
+        *(digits + count) = 48 + ((n % 10) as u8);
+        count += 1;
+        n = n / 10;
+    }
+    var total = n0;
+    while (count > 0) {
+        count -= 1;
+        * (out + total) = *(digits + count);
+        total += 1;
+    }
+    mem.heap_free(raw, 32);
+    return total;
+}
+
+/// 从 selflex 的真实 `[N]str` 常量表生成一个等价的编译期分派函数。
+/// 表的条目、顺序和字符串字节全部来自 std/selflex.z；这里不维护第二份词法表。
+fn fe_selflex_gen_lookup(out: *mut u8, tot0: usize, text: str, decl: str, fname: str, ok: *mut bool) -> usize {
+    var tot = tot0;
+    var p: usize = 0;
+    var begin: usize = usize_max();
+    while (p < @len(text)) {
+        let nz = ce_skip_noise_at(text, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (p + @len(decl) <= @len(text) and fe_slice_is(text, p, @len(decl), decl)) {
+            begin = p + @len(decl);
+            break;
+        }
+        p += 1;
+    }
+    if (begin == usize_max()) {
+        fe_diag("selfexpr", "error[E0901]: selflex constant-table lowering cannot find `", decl,
+            0, @len(decl), "`; the real source layout changed and must be revalidated");
+        * ok = false;
+        return tot;
+    }
+    var open = begin;
+    while (open < @len(text) and text[open] != 123) {
+        open += 1;
+    }
+    if (open >= @len(text)) {
+        *ok = false;
+        return tot;
+    }
+    let h1: str = "fn ";
+    tot = fe_pb_push(out, tot, h1, 0, @len(h1));
+    tot = fe_pb_push(out, tot, fname, 0, @len(fname));
+    let h2: str = "(i: usize) -> str {\n";
+    tot = fe_pb_push(out, tot, h2, 0, @len(h2));
+    var index: usize = 0;
+    p = open + 1;
+    while (p < @len(text)) {
+        if (text[p] == 59) {
+            break;
+        }
+        if (text[p] != 34) {
+            p += 1;
+            continue;
+        }
+        let so = p;
+        p += 1;
+        while (p < @len(text)) {
+            if (text[p] == 92 and p + 1 < @len(text)) {
+                p += 2;
+                continue;
+            }
+            if (text[p] == 34) {
+                p += 1;
+                break;
+            }
+            p += 1;
+        }
+        let c1: str = "    if (i == ";
+        tot = fe_pb_push(out, tot, c1, 0, @len(c1));
+        tot = fe_pb_push_usize(out, tot, index);
+        let c2: str = ") { return ";
+        tot = fe_pb_push(out, tot, c2, 0, @len(c2));
+        tot = fe_pb_push(out, tot, text, so, p - so);
+        let c3: str = "; }\n";
+        tot = fe_pb_push(out, tot, c3, 0, @len(c3));
+        index += 1;
+    }
+    if (index == 0) {
+        fe_diag("selfexpr",
+            "error[E0901]: selflex constant-table lowering found no strings in `", decl, 0, @len(
+            decl), "`");
+        * ok = false;
+        return tot;
+    }
+    let tail: str = "    @panic(\"selflex constant table index out of bounds\");\n    return \"\";\n}\n\n";
+    tot = fe_pb_push(out, tot, tail, 0, @len(tail));
+    return tot;
+}
+
+/// selflex 的三张大型常量表在合并期降为真实源码分派函数。
+///
+/// `--cc=self` 的通用 CT_K_ARR 是一元素一 i64 槽，无法表示两槽 `str`，更不能把
+/// `KwEntry{word:str,tag:str}` 静默压成一个机器字。这里不放宽那条不安全的通道，
+/// 而是在 Z 源码层做编译期 lowering：KWS/TAG_NAMES/KW_TABLE[i].word 的全部读取
+/// 改成查表函数；函数体由原表逐项生成，动态下标语义不变，越界仍 panic。
+fn fe_pb_push_selflex_lowered(out: *mut u8, tot0: usize, text: str, ok: *mut bool) -> usize {
+    var tot = fe_selflex_gen_lookup(out, tot0, text, "const KWS", "selflex_kws_at", ok);
+    if (not *ok) {
+        return tot;
+    }
+    let tag_decl: str = "pub const TAG_NAMES";
+    let tag_fn: str = "selflex_tag_name_at";
+    tot = fe_selflex_gen_lookup(out, tot, text, tag_decl, tag_fn, ok);
+    if (not *ok) {
+        return tot;
+    }
+    var p: usize = 0;
+    while (p < @len(text)) {
+        let nz = ce_skip_noise_at(text, p);
+        if (nz != p) {
+            tot = fe_pb_push(out, tot, text, p, nz - p);
+            p = nz;
+            continue;
+        }
+        if (p + 6 <= @len(text) and fe_slice_is(text, p, 6, "@alloc")) {
+            let an: str = "mem.heap_alloc";
+            tot = fe_pb_push(out, tot, an, 0, @len(an));
+            p += 6;
+            continue;
+        }
+        if (p + 5 <= @len(text) and fe_slice_is(text, p, 5, "@free")) {
+            let fnn: str = "mem.heap_free";
+            tot = fe_pb_push(out, tot, fnn, 0, @len(fnn));
+            p += 5;
+            continue;
+        }
+        let kws_decl: str = "const KWS";
+        let kw_decl: str = "const KW_TABLE";
+        if ((p + @len(kws_decl) <= @len(text) and fe_slice_is(text, p, @len(kws_decl), kws_decl))
+            or (p + @len(kw_decl) <= @len(text) and fe_slice_is(text, p, @len(kw_decl), kw_decl)) or (
+            p + @len(tag_decl) <= @len(text) and fe_slice_is(text, p, @len(tag_decl), tag_decl))) {
+            while (p < @len(text) and text[p] != 59) {
+                let dn = ce_skip_noise_at(text, p);
+                if (dn != p) {
+                    p = dn;
+                } else {
+                    p += 1;
+                }
+            }
+            if (p < @len(text)) {
+                p += 1;
+            }
+            continue;
+        }
+        let kws_name: str = "KWS";
+        let tags_name: str = "TAG_NAMES";
+        let table_name: str = "KW_TABLE";
+        var which: usize = 0;
+        var nl: usize = 0;
+        if (p + 3 <= @len(text) and fe_slice_is(text, p, 3, kws_name)) {
+            which = 1;
+            nl = 3;
+        } else if (p + 9 <= @len(text) and fe_slice_is(text, p, 9, tags_name)) {
+            which = 2;
+            nl = 9;
+        } else if (p + 8 <= @len(text) and fe_slice_is(text, p, 8, table_name)) {
+            which = 3;
+            nl = 8;
+        }
+        if (which != 0 and (p == 0 or not ((text[p - 1] >= 97 and text[p - 1] <= 122) or (text[p
+            - 1] >= 65 and text[p - 1] <= 90) or (text[p - 1] >= 48 and text[p - 1] <= 57) or text[p
+            - 1] == 95))) {
+            var q = p + nl;
+            ce_skip_ws(text, &mut q);
+            if (q < @len(text) and text[q] == 91) {
+                q += 1;
+                ce_skip_ws(text, &mut q);
+                let io = q;
+                var depth: usize = 1;
+                while (q < @len(text) and depth > 0) {
+                    let inz = ce_skip_noise_at(text, q);
+                    if (inz != q) {
+                        q = inz;
+                        continue;
+                    }
+                    if (text[q] == 91) {
+                        depth += 1;
+                    } else if (text[q] == 93) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            break;
+                        }
+                    }
+                    q += 1;
+                }
+                if (depth != 0) {
+                    fe_diag("selfexpr",
+                        "error[E0901]: unclosed selflex constant-table subscript", text, p, nl, "");
+                    * ok = false;
+                    return tot;
+                }
+                let ie = q;
+                q += 1;
+                ce_skip_ws(text, &mut q);
+                if (which == 3) {
+                    if (q + 5 > @len(text) or text[q] != 46 or not fe_slice_is(text, q + 1, 4,
+                        "word")) {
+                        fe_diag("selfexpr",
+                            "error[E0901]: KW_TABLE lowering only supports `.word`; another field requires a new validated lowering",
+                            text, p, nl, "");
+                        * ok = false;
+                        return tot;
+                    }
+                    q += 5;
+                }
+                var lf: str = "selflex_kws_at";
+                if (which == 2) {
+                    let lft: str = "selflex_tag_name_at";
+                    lf = lft;
+                }
+                tot = fe_pb_push(out, tot, lf, 0, @len(lf));
+                let lp: str = "(";
+                tot = fe_pb_push(out, tot, lp, 0, 1);
+                tot = fe_pb_push(out, tot, text, io, ie - io);
+                let rp: str = ")";
+                tot = fe_pb_push(out, tot, rp, 0, 1);
+                p = q;
+                continue;
+            }
+        }
+        tot = fe_pb_push(out, tot, text, p, 1);
+        p += 1;
+    }
+    return tot;
+}
+
+/// `text_at(p, 0)[0]` 是返回 str 的调用再取首字节。通用表达式通道没有
+/// “两槽返回 + 下标”的组合，但 selflex 已有同语义的 `at(str, usize)`；合并时改写
+/// 这一处为 `at(text_at(p, 0), 0)`，复用已验证的 str 实参与字节下标通道。
+fn fe_pb_push_selfparse_lowered(out: *mut u8, tot0: usize, text: str) -> usize {
+    var tot = tot0;
+    let from: str = "text_at(p, 0)[0]";
+    let to: str = "at(text_at(p, 0), 0)";
+    var p: usize = 0;
+    while (p < @len(text)) {
+        let nz = ce_skip_noise_at(text, p);
+        if (nz != p) {
+            tot = fe_pb_push(out, tot, text, p, nz - p);
+            p = nz;
+            continue;
+        }
+        let slice_mid: str = "s[run..i]";
+        if (p + @len(slice_mid) <= @len(text) and fe_slice_is(text, p, @len(slice_mid),
+            slice_mid)) {
+            let slice_mid_new: str = "substr_ptr((&mut s[0]) as *mut u8, run, i)";
+            tot = fe_pb_push(out, tot, slice_mid_new, 0, @len(slice_mid_new));
+            p += @len(slice_mid);
+            continue;
+        }
+        let slice_tail: str = "s[run..@len(s)]";
+        if (p + @len(slice_tail) <= @len(text) and fe_slice_is(text, p, @len(slice_tail),
+            slice_tail)) {
+            let slice_tail_new: str = "substr_ptr((&mut s[0]) as *mut u8, run, @len(s))";
+            tot = fe_pb_push(out, tot, slice_tail_new, 0, @len(slice_tail_new));
+            p += @len(slice_tail);
+            continue;
+        }
+        let jget_kw: str = "jget(";
+        if (p + @len(jget_kw) <= @len(text) and fe_slice_is(text, p, @len(jget_kw), jget_kw)) {
+            var jq = p + @len(jget_kw);
+            let jargs_o = jq;
+            var jdepth: usize = 1;
+            while (jq < @len(text) and jdepth > 0) {
+                let jnz = ce_skip_noise_at(text, jq);
+                if (jnz != jq) {
+                    jq = jnz;
+                    continue;
+                }
+                if (text[jq] == 40) {
+                    jdepth += 1;
+                } else if (text[jq] == 41) {
+                    jdepth -= 1;
+                    if (jdepth == 0) {
+                        break;
+                    }
+                }
+                jq += 1;
+            }
+            var jfo = jq + 2;
+            ce_skip_ws(text, &mut jfo);
+            let jfa = sx_scan_ident(text, jfo);
+            if (jdepth == 0 and jq + 2 < @len(text) and text[jq + 1] == 46 and jfa - jfo == 1
+                and text[jfo] == 115) {
+                let jaccess: str = "jget_str(";
+                tot = fe_pb_push(out, tot, jaccess, 0, @len(jaccess));
+                tot = fe_pb_push(out, tot, text, jargs_o, jq - jargs_o);
+                let jclose: str = ")";
+                tot = fe_pb_push(out, tot, jclose, 0, 1);
+                p = jfa;
+                continue;
+            }
+        }
+        let node_get_kw: str = "node_get(";
+        if (p + @len(node_get_kw) <= @len(text) and fe_slice_is(text, p, @len(node_get_kw),
+            node_get_kw)) {
+            var nq = p + @len(node_get_kw);
+            let nargs_o = nq;
+            var ndepth: usize = 1;
+            while (nq < @len(text) and ndepth > 0) {
+                let nnz = ce_skip_noise_at(text, nq);
+                if (nnz != nq) {
+                    nq = nnz;
+                    continue;
+                }
+                if (text[nq] == 40) {
+                    ndepth += 1;
+                } else if (text[nq] == 41) {
+                    ndepth -= 1;
+                    if (ndepth == 0) {
+                        break;
+                    }
+                }
+                nq += 1;
+            }
+            if (ndepth == 0 and nq + 2 < @len(text) and text[nq + 1] == 46) {
+                var nfo = nq + 2;
+                ce_skip_ws(text, &mut nfo);
+                let nfa = sx_scan_ident(text, nfo);
+                var access: str = "";
+                if (nfa - nfo == 4 and fe_slice_is(text, nfo, 4, "kind")) {
+                    let ak: str = "node_kind(";
+                    access = ak;
+                } else if (nfa - nfo == 3 and fe_slice_is(text, nfo, 3, "off")) {
+                    let ao: str = "node_off(";
+                    access = ao;
+                } else if (nfa - nfo == 3 and fe_slice_is(text, nfo, 3, "len")) {
+                    let al: str = "node_len(";
+                    access = al;
+                }
+                if (@len(access) > 0) {
+                    tot = fe_pb_push(out, tot, access, 0, @len(access));
+                    tot = fe_pb_push(out, tot, text, nargs_o, nq - nargs_o);
+                    let close: str = ")";
+                    tot = fe_pb_push(out, tot, close, 0, 1);
+                    p = nfa;
+                    continue;
+                }
+            }
+        }
+        let tok_off_expr: str = "return (*(((*p).toks + (*p).i + k))).off";
+        if (p + @len(tok_off_expr) <= @len(text) and fe_slice_is(text, p, @len(tok_off_expr),
+            tok_off_expr)) {
+            let tok_off_new: str = "let tok_tmp = *(((*p).toks + (*p).i + k)); return tok_tmp.off";
+            tot = fe_pb_push(out, tot, tok_off_new, 0, @len(tok_off_new));
+            p += @len(tok_off_expr);
+            continue;
+        }
+        let tok_len_expr: str = "return (*(((*p).toks + (*p).i + k))).len";
+        if (p + @len(tok_len_expr) <= @len(text) and fe_slice_is(text, p, @len(tok_len_expr),
+            tok_len_expr)) {
+            let tok_len_new: str = "let tok_tmp = *(((*p).toks + (*p).i + k)); return tok_tmp.len";
+            tot = fe_pb_push(out, tot, tok_len_new, 0, @len(tok_len_new));
+            p += @len(tok_len_expr);
+            continue;
+        }
+        let vnames_decl: str = "var vnames: [128]str = [128]str{";
+        if (p + @len(vnames_decl) <= @len(text) and fe_slice_is(text, p, @len(vnames_decl),
+            vnames_decl)) {
+            let soa2: str = "var vname_ptr: [128]usize;\n        var vname_len: [128]usize;";
+            tot = fe_pb_push(out, tot, soa2, 0, @len(soa2));
+            p += @len(vnames_decl);
+            while (p < @len(text)) {
+                let nz3 = ce_skip_noise_at(text, p);
+                if (nz3 != p) {
+                    p = nz3;
+                    continue;
+                }
+                if (text[p] == 125) {
+                    p += 1;
+                    ce_skip_ws(text, &mut p);
+                    if (ce_peek(text, p) == 59) {
+                        p += 1;
+                    }
+                    break;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        let vname_set: str = "vnames[variants] = text_at(p, 0)";
+        if (p + @len(vname_set) <= @len(text) and fe_slice_is(text, p, @len(vname_set),
+            vname_set)) {
+            let set_soa2: str = "let vname_tmp = text_at(p, 0); vname_ptr[variants] = (&mut vname_tmp[0]) as usize; vname_len[variants] = @len(vname_tmp)";
+            tot = fe_pb_push(out, tot, set_soa2, 0, @len(set_soa2));
+            p += @len(vname_set);
+            continue;
+        }
+        let vname_get: str = "vnames[vi]";
+        if (p + @len(vname_get) <= @len(text) and fe_slice_is(text, p, @len(vname_get),
+            vname_get)) {
+            let get_soa2: str = "obs_rt.zrt_str_make(vname_ptr[vi] as *mut u8, vname_len[vi])";
+            tot = fe_pb_push(out, tot, get_soa2, 0, @len(get_soa2));
+            p += @len(vname_get);
+            continue;
+        }
+        let fnames_decl: str = "var fnames: [256]str = [256]str{";
+        if (p + @len(fnames_decl) <= @len(text) and fe_slice_is(text, p, @len(fnames_decl),
+            fnames_decl)) {
+            let soa: str = "var fname_ptr: [256]usize;\n            var fname_len: [256]usize;";
+            tot = fe_pb_push(out, tot, soa, 0, @len(soa));
+            p += @len(fnames_decl);
+            while (p < @len(text)) {
+                let nz2 = ce_skip_noise_at(text, p);
+                if (nz2 != p) {
+                    p = nz2;
+                    continue;
+                }
+                if (text[p] == 125) {
+                    p += 1;
+                    ce_skip_ws(text, &mut p);
+                    if (ce_peek(text, p) == 59) {
+                        p += 1;
+                    }
+                    break;
+                }
+                p += 1;
+            }
+            continue;
+        }
+        let fname_set: str = "fnames[fields] = fname";
+        if (p + @len(fname_set) <= @len(text) and fe_slice_is(text, p, @len(fname_set),
+            fname_set)) {
+            let set_soa: str = "fname_ptr[fields] = (&mut fname[0]) as usize; fname_len[fields] = @len(fname)";
+            tot = fe_pb_push(out, tot, set_soa, 0, @len(set_soa));
+            p += @len(fname_set);
+            continue;
+        }
+        let fname_get: str = "fnames[fi]";
+        if (p + @len(fname_get) <= @len(text) and fe_slice_is(text, p, @len(fname_get),
+            fname_get)) {
+            let get_soa: str = "obs_rt.zrt_str_make(fname_ptr[fi] as *mut u8, fname_len[fi])";
+            tot = fe_pb_push(out, tot, get_soa, 0, @len(get_soa));
+            p += @len(fname_get);
+            continue;
+        }
+        if (p + @len(from) <= @len(text) and fe_slice_is(text, p, @len(from), from)) {
+            tot = fe_pb_push(out, tot, to, 0, @len(to));
+            p += @len(from);
+            continue;
+        }
+        tot = fe_pb_push(out, tot, text, p, 1);
+        p += 1;
+    }
+    let node_accessors: str = "\nfn node_kind(a: *mut SP_Arena, idx: usize) -> usize { let n = node_get(a, idx); return n.kind; }\nfn node_off(a: *mut SP_Arena, idx: usize) -> usize { let n = node_get(a, idx); return n.off; }\nfn node_len(a: *mut SP_Arena, idx: usize) -> usize { let n = node_get(a, idx); return n.len; }\nfn jget_str(a: *mut JSP_Arena, idx: usize) -> str { let n = jget(a, idx); return n.s; }\n";
+    tot = fe_pb_push(out, tot, node_accessors, 0, @len(node_accessors));
+    return tot;
+}
+
+/// 递归合并 Z 前端模块及其 `std.self*` 依赖。
+///
+/// 旧实现只把主文件直接 import 的模块拼进来，并只认识 selfexpr 的 selfelf/selfpe
+/// 两个嵌套依赖；于是 selfparse 里的 `selflex.tag_id(…)` 被留给表达式发射器，
+/// 后者只能把 `selflex` 误当方法接收者。这里在**文本合并边界**解析命名空间：
+/// 深度优先补齐传递依赖、每个模块只拼一次、所有已知前缀由 fe_pb_push_dq 剥掉。
+/// 函数、常量与模块限定类型名因此走同一套裸名解析，不新增一套运行期 ABI。
+fn fe_merge_frontend_tree(input_path: str, name: str, buf: *mut u8, tot: *mut usize, narea: *mut u8,
+    narea_len: *mut usize, imoff: *mut usize, imlen: *mut usize, imn: *mut usize, done: *mut usize,
+    ok: *mut bool) -> void {
+    let fi = fe_frontend_index(name);
+    if (fi == usize_max()) {
+        fe_diag("selfexpr",
+            "error[E0901]: unknown Z frontend module in recursive source merge: `", name, 0, @len(
+            name), "`");
+        * ok = false;
+        return;
+    }
+    if (*(done + fi) != 0) {
+        return;
+    }
+    // 先登记再下降：若未来前端模块形成依赖环，也必须具名停止重复合并，而不是爆栈。
+    * (done + fi) = 1;
+    if (*imn < FE_MAX_IMPORTS) {
+        *(imoff + *imn) = *narea_len;
+        * (imlen + *imn) = @len(name);
+        * narea_len = fe_pb_push(narea, *narea_len, name, 0, @len(name));
+        * imn += 1;
+    }
+    var read_ok = true;
+    let text = fe_std_self_text(input_path, name, &mut read_ok);
+    if (not read_ok) {
+        *ok = false;
+        return;
+    }
+    var dep: usize = 0;
+    while (dep < 7) {
+        let full = fe_frontend_full_name(dep);
+        if (fe_has_import(text, full)) {
+            let dep_name = fe_frontend_name(dep);
+            fe_merge_frontend_tree(input_path, dep_name, buf, tot, narea, narea_len, imoff,
+                imlen, imn, done, ok);
+            if (not *ok) {
+                return;
+            }
+        }
+        dep += 1;
+    }
+    if (*tot + @len(text) + 1 > FE_MAX_SRC) {
+        fe_diag("selfexpr", "error[E0901]: merged source exceeds FE_MAX_SRC while importing `",
+            name, 0, @len(name), "` (recursive Z frontend source merge)");
+        * ok = false;
+        return;
+    }
+    let mem_import: str = "import std.mem;\n";
+    * tot = fe_pb_push(buf, *tot, mem_import, 0, @len(mem_import));
+    if (fi == 0) {
+        *tot = fe_pb_push_selflex_lowered(buf, *tot, text, ok);
+        if (not *ok) {
+            return;
+        }
+    } else if (fi == 1) {
+        let pcap = @len(text) + 128;
+        var praw = mem.heap_alloc(pcap) catch |e| {
+            fe_diag("selfexpr", "error[E0901]: cannot allocate selfparse lowering buffer", text,
+                0, 0, "");
+            * ok = false;
+            return;
+        };
+        let pbuf: *mut u8 = praw as *mut u8;
+        let plen = fe_pb_push_dq(pbuf, 0, text, name);
+        let ptext = obs_rt.zrt_str_make(pbuf, plen);
+        * tot = fe_pb_push_selfparse_lowered(buf, *tot, ptext);
+        mem.heap_free(praw, pcap);
+    } else {
+        *tot = fe_pb_push_dq(buf, *tot, text, name);
+    }
+    * (buf + *tot) = 10;
+    * tot += 1;
+}
+
 fn fe_resolve_std_module(input_path: str, modname: str, pb: *mut u8, outlen: *mut usize) -> bool {
     if (@len(input_path) == 0) {
         fe_diag("selfexpr", "error[E0105]: cannot resolve `import std.", modname, 0, @len(
@@ -41607,6 +42692,7 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
     var imoff = fe16();
     var imlen = fe16();
     var imn: usize = 0;
+    var frontend_done = fe16();
     // std.crypto 固定面是否已注入（std.x25519 依赖它；只许注入一次，否则重定义）
     var crypto_done = false;
     // TLS 切片（M3-288）：std.tls / std.tls13 也走真源码；各自只注入一次。
@@ -41977,6 +43063,21 @@ fn fe_merge_imports(src: str, input_path: str, ok: *mut bool) -> str {
                     tot = fe_pb_push(buf, tot, xtext, 0, @len(xtext));
                     * (buf + tot) = 10;
                     tot += 1;
+                }
+                mem.heap_free(nb_raw, FE_MAX_MSG);
+                continue;
+            }
+            // Z 前端模块：连同传递依赖做真源码递归合并。主文件里重复 import
+            // selfdiag/selflex 等只登记一次，避免合并后的跨模块重名假诊断。
+            if (std_sort == 0 and fe_std_frontend_merge(src, no, nlen)) {
+                let frontend_name = src[no + 4..no + nlen];
+                fe_merge_frontend_tree(input_path, frontend_name, buf, &mut tot, narea, &mut narea_len,
+                    &mut imoff[0], &mut imlen[0], &mut imn, &mut frontend_done[0], ok);
+                if (not *ok) {
+                    mem.heap_free(narea_raw, FE_MAX_MSG);
+                    mem.heap_free(buf_raw, FE_MAX_SRC);
+                    mem.heap_free(nb_raw, FE_MAX_MSG);
+                    return "";
                 }
                 mem.heap_free(nb_raw, FE_MAX_MSG);
                 continue;

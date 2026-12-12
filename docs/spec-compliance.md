@@ -17034,3 +17034,37 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 - `z`：`FE_MAX_IMPORTS` 上限
 
 ⇒ **每一片都要单独做**；本轮只交付**聚合解引用读 + 取址** 这一块净能力 ✓
+
+## 附 698：M3-323（2026-12-12）— **`zast` 可由 `zself` 编出**（Z-only 全链的第一块）
+
+### 一、能力
+
+`./zig-out/bin/zself /tmp/xx/zast @selfhost/ast.z` ⇒ 编出 `zast`（Z 写的 parser CLI），
+`zast examples/hello.z` 的输出与参考 `z ast` **逐字节一致** ✅（我独立 cmp）
+
+### 二、本轮做的（`std/selfexpr.z`）
+
+- **递归真源码合并 + 去重**（前端模块 import 链）
+- **模块限定前缀剥离**（`selflex.tag_at(...)` 等调用/常量引用）
+- **selflex 大表**（`[46]KwEntry` comptime 结构体数组）由原表生成查分派
+- **聚合指针读写**、**字段复合赋值**、字符串/指针若干固定面
+- **容量**：`FE_MAX_IMPORTS` 8→16、`FE_MAX_SLOTS` 3072→8192（`FE_FRAME` 65536）
+
+### 三、验收（我独立跑）
+
+| 项 | 结果 |
+|---|---|
+| `zast` 由 `zself` 编出并运行 | ✅ 与参考逐字节一致 |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0，我独立跑）✅ |
+| 自举定点 / 自举验证 | FIXPOINT / 126/0/1 ✅ |
+| 四份探针 / fmt / docs / fib | 4×PASS / OK / PASS / PASS(22) ✅ |
+
+### 四、**其余三个工具仍具名拒绝**（不冒称）
+
+| 工具 | 卡点 |
+|---|---|
+| `zdiag` | `selfdiag.z:40` 的 `obs_rt.zrt_static_slot_get/set` 固定面 |
+| `zfmt` | `selffmt.z:242` 的 `(*f).diag_code`（F 42 字段超 `FE_MAX_FIELDS=16`）|
+| `z` | `CT_MAX_FRAMES` 常量登记（`FE_MAX_CONSTS=512` 容量不足）|
+
+⇒ 这三项是**后续切片** ✓ 本轮只交付 **`zast` 可用** ✓
