@@ -13973,7 +13973,7 @@ ZW
         cmp -s "$TMP/sb.want" "$TMP/sb.refout" || sb_bad="$sb_bad ref-not-pinned"
         cmp -s "$TMP/sb.want" "$TMP/sb.selfout" || sb_bad="$sb_bad self-not-pinned"
     fi
-    # (b) `mk(9).n`（调用结果上取字段）：**具名拒绝**、不产出二进制
+    # (b) `mk(9).n`（调用结果上取字段）：临时槽接收 sret 后读字段并输出 9。
     cat > "$TMP/sb_field.z" <<'ZEOF'
 module main;
 
@@ -13993,19 +13993,21 @@ fn main() -> !void {
     io.newline();
 }
 ZEOF
-    rm -f "$TMP/sbf.bin"
-    if "$TMP/zself" "$TMP/sbf.bin" "@$TMP/sb_field.z" >"$TMP/sbf.log" 2>&1; then
-        sb_bad="$sb_bad field-on-call(accepted)"
-    elif [ -e "$TMP/sbf.bin" ]; then
-        sb_bad="$sb_bad field-on-call(binary-emitted)"
-    elif ! grep -q "error\[E09" "$TMP/sbf.log"; then
-        sb_bad="$sb_bad field-on-call(unnamed)"
-    elif ! grep -qF "拿不到目标槽" "$TMP/sbf.log"; then
-        sb_bad="$sb_bad field-on-call(wrong-reason)"
+    rm -f "$TMP/sbf.bin" "$TMP/sbf.out"
+    if ! "$TMP/zself" "$TMP/sbf.bin" "@$TMP/sb_field.z" >"$TMP/sbf.log" 2>&1; then
+        sb_bad="$sb_bad field-on-call(build-failed)"
+    elif [ ! -e "$TMP/sbf.bin" ]; then
+        sb_bad="$sb_bad field-on-call(no-binary)"
+    else
+        chmod +x "$TMP/sbf.bin"
+        "$TMP/sbf.bin" > "$TMP/sbf.out" 2>&1 || true
+        if ! cmp -s "$TMP/sbf.out" <(printf '9\n'); then
+            sb_bad="$sb_bad field-on-call(wrong-output)"
+        fi
     fi
 
     if [ -z "$sb_bad" ]; then
-        ok "struct by-value return/argument: \`return S { … };\` (sret literal), \`return mk(v);\` (call as return value), \`take(mk(7))\` (call as by-value argument) and \`take(S { … })\` (literal as by-value argument) all match the reference byte for byte (11 pinned lines, incl. an i64 field and two branches of \`return S { … };\`), with NO spurious diagnostic on success; \`mk(9).n\` (field read on a call result, which has no sret target slot) is refused BY NAME with the fix spelled out"
+        ok "struct by-value return/argument: \`return S { … };\` (sret literal), \`return mk(v);\` (call as return value), \`take(mk(7))\` (call as by-value argument) and \`take(S { … })\` (literal as by-value argument) all match the reference byte for byte (11 pinned lines, incl. an i64 field and two branches of \`return S { … };\`), with NO spurious diagnostic on success; \`mk(9).n\` uses a caller-owned temporary sret slot and prints 9"
     else
         bad "struct by-value return/argument regressed:$sb_bad"
     fi
