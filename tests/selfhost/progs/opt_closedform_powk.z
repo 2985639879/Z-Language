@@ -1,0 +1,108 @@
+// 闭式变体 9：几何乘积 `p = p*k` / `p *= k`，k=3..127。
+// 非零初值走带溢出检查的平方求幂；零初值直接归零。覆盖三种写法、i64/i32、
+// 零/一/大 N、非零入口、`<=` 与非闭式回退。
+module main;
+import std.io;
+import std.process;
+fn main() -> i32 {
+    var z: i64 = (process.proc_argc() as i64) - 1;
+    var z32: i32 = (process.proc_argc() as i32) - 1;
+    var a: i64 = z + 2;
+    var i: i64 = 0;
+    while (i < 0) {
+        a = a * 3;
+        i += 1;
+    }
+    io.print_int(a);
+    io.newline();
+    var b: i64 = z + 1;
+    var j: i64 = 0;
+    while (j < 1) {
+        b = b * 3;
+        j += 1;
+    }
+    io.print_int(b);
+    io.newline();
+    var c: i64 = z + 1;
+    var k: i64 = 0;
+    while (k < 10) {
+        c = c * 3;
+        k += 1;
+    }
+    io.print_int(c);
+    io.newline();
+    var d: i64 = z + 1;
+    var l: i64 = 0;
+    while (l < 5) {
+        d = 4 * d;
+        l += 1;
+    }
+    io.print_int(d);
+    io.newline();
+    var e: i64 = z - 1;
+    var m: i64 = 0;
+    while (m < 5) {
+        e *= 5;
+        m += 1;
+    }
+    io.print_int(e);
+    io.newline();
+    var f: i64 = z + 1;
+    var n: i64 = 0;
+    while (n < 10) {
+        f = f * 10;
+        n += 1;
+    }
+    io.print_int(f);
+    io.newline();
+    var g: i64 = (process.proc_argc() as i64) - 1;
+    var o: i64 = 0;
+    while (o < 20000000) {
+        g = g * 3;
+        o += 1;
+    }
+    io.print_int(g);
+    io.newline();
+    var h: i32 = z32 + 1;
+    var p: i32 = 0;
+    while (p < 9) {
+        h = h * 3;
+        p += 1;
+    }
+    io.print_int(h as i64);
+    io.newline();
+    var q: i32 = z32 - 1;
+    var r: i32 = 0;
+    while (r < 7) {
+        q *= 4;
+        r += 1;
+    }
+    io.print_int(q as i64);
+    io.newline();
+    var s: i64 = z + 1;
+    var t: i64 = 5;
+    while (t < 10) {
+        s = s * 3;
+        t += 1;
+    }
+    io.print_int(s);
+    io.newline();
+    var u: i64 = z + 1;
+    var v: i64 = 0;
+    while (v <= 9) {
+        u = u * 3;
+        v += 1;
+    }
+    io.print_int(u);
+    io.newline();
+    var w: i64 = z + 1;
+    var x: i64 = 0;
+    while (x < 4) {
+        w = w * 3;
+        x += 1;
+        w = w + 0;
+    }
+    io.print_int(w);
+    io.newline();
+    return 0;
+}

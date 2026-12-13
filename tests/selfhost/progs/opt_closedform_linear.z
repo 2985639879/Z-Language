@@ -1,0 +1,106 @@
+// 闭式变体 8：广义等差 `s = s + a*i + b`。
+// 覆盖两种 AST 形状、i64/i32、负系数、零/一/大 N、非零入口、`<=`、负入口回退、
+// 以及异号系数（必须走普通循环）。
+module main;
+import std.io;
+fn main() -> i32 {
+    var a: i64 = 5;
+    var i: i64 = 0;
+    while (i < 0) {
+        a = a + 3 * i + 2;
+        i += 1;
+    }
+    io.print_int(a);
+    io.newline();
+    var b: i64 = 0;
+    var j: i64 = 0;
+    while (j < 10) {
+        b = b + 3 * j + 2;
+        j += 1;
+    }
+    io.print_int(b);
+    io.newline();
+    var c: i64 = 0;
+    var k: i64 = 5;
+    while (k < 10) {
+        c = c + 3 * k + 2;
+        k += 1;
+    }
+    io.print_int(c);
+    io.newline();
+    var d: i64 = 0;
+    var l: i64 = 0;
+    while (l <= 9) {
+        d = d + 3 * l + 2;
+        l += 1;
+    }
+    io.print_int(d);
+    io.newline();
+    var e: i64 = 0;
+    var m: i64 = 0;
+    while (m < 10) {
+        e = e + (0 - 2) * m + (0 - 3);
+        m += 1;
+    }
+    io.print_int(e);
+    io.newline();
+    var f: i64 = 0;
+    var n: i64 = 0;
+    while (n < 1000) {
+        f = f + 0 * n + 7;
+        n += 1;
+    }
+    io.print_int(f);
+    io.newline();
+    var g: i64 = 0;
+    var o: i64 = 0;
+    while (o < 10) {
+        g = g + (4 * o + 3);
+        o += 1;
+    }
+    io.print_int(g);
+    io.newline();
+    var h: i64 = 0;
+    var p: i64 = 0;
+    while (p < 1000000) {
+        h = h + 1 * p + 1;
+        p += 1;
+    }
+    io.print_int(h);
+    io.newline();
+    var q: i32 = 0;
+    var r: i32 = 0;
+    while (r < 100) {
+        q = q + 3 * r + 2;
+        r += 1;
+    }
+    io.print_int(q as i64);
+    io.newline();
+    var s: i32 = -5;
+    var t: i32 = 0;
+    while (t < 10) {
+        s = s + (0 - 2) * t + (0 - 3);
+        t += 1;
+    }
+    io.print_int(s as i64);
+    io.newline();
+    // 异号系数不接闭式，但结果必须一致。
+    var u: i64 = 0;
+    var v: i64 = 0;
+    while (v < 10) {
+        u = u + 3 * v + (0 - 2);
+        v += 1;
+    }
+    io.print_int(u);
+    io.newline();
+    // 负入口回退普通循环。
+    var w: i64 = 0;
+    var x: i64 = -2;
+    while (x < 5) {
+        w = w + 2 * x + 3;
+        x += 1;
+    }
+    io.print_int(w);
+    io.newline();
+    return 0;
+}
