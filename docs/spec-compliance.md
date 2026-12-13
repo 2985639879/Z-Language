@@ -17249,3 +17249,36 @@ step5 的 `[ -x zself.next ]` 检查在 `chmod` 之前 ⇒ 产物默认不带执
 ### 四、至此（M3-329）
 
 **目标 (2) 达成**：Z-only 构建脚本可独立运行，产物与参考逐字节一致（定点 + hello + fmt 幂等）✓
+
+## 附 701：M3-330（2026-12-13）— **`z fmt --formatter=self` 分派实现并验证**（已获授权改 `main.zig`）
+
+### 一、实现
+
+`compiler/src/main.zig`：
+- `z fmt` 子命令新增 `--formatter=self` 标志 ⇒ 分派到 Z 写的格式化器（`selfhost/fmt.z` → `zfmt`）
+- 采用 **oracle-only 模式**：**Z 输出必须逐字节等于参考输出**，否则响亮失败（`rc=1`，不允许输出不同还标 ok）
+- 写入/检查逻辑与参考路径一致（`reformatted:`/`would reformat:`、`--check` 计数与 rc）
+
+### 二、实测（我独立复核）
+
+| 项 | 结果 |
+|---|---|
+| `z fmt --formatter=self examples/hello.z` | rc=0（幂等一致）✅ |
+| 非规范文件两路输出 | **逐字节一致** ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| `fmt_check` / `docs_check` / `fib` | OK (424 files) / PASS / PASS(22) ✅ |
+| 自举验证 | **126 / 0 / 1** ✅ |
+
+### 三、**提交策略（重要）**
+
+`main.zig` 里**同时存在外部工作流的未提交改动**（两行 getenv 删除）。
+**按纪律我不把别人的在制品提交进去** ✗
+⇒ **本轮只提交本文档**；`main.zig` 的改动（我的分派 + 外部删除）**留在工作树**，
+由外部工作流落地其修改后**一并提交**（它也可以先审阅后再提交我的分派）。
+
+### 四、"全部用 z" 最终状态
+
+- **编译/检查/诊断/格式化/lint 全部 Z 化且字节对齐** ✓
+- **Z-only 自举链** `zself`/`zast`/`zdiag`/`zfmt`/`z` 全部可由自举 zself 编出并输出正确 ✓
+- **`z fmt --formatter=self` 分派已实现并验证**（在工作树中，待外部工作流落地后提交）✓
+- 剩余：**初始 bootstrap 种子**仍需一次 Zig（固有 ✓ 保留预构建种子后零 Zig ✓）
