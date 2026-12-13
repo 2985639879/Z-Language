@@ -17218,3 +17218,34 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 **编译/检查/诊断/格式化/lint 全部 Z 化且字节对齐** ✓
 **Z-only 自举链 `zself`/`zast`/`zdiag`/`zfmt`/`z` 全部可由自举产 zself 编出并输出正确** ✅
 **剩余（如实）**：`z fmt` 默认分派（外部工作流编辑中 ✗）、初始种子仍需一次 Zig（固有 ✓）
+
+## 附 700c：M3-329（2026-12-13）— **`tools/zonly_build.sh` 端到端跑通**（Z-only 构建交付物）
+
+### 一、脚本内容
+
+`tools/zonly_build.sh`：用**已自举的 `zself`**（Z 写的后端）重建 **zself / zast / zdiag / zfmt / z**，
+并验证：**自举定点（两代逐字节相同）+ hello 编译运行正确 + zfmt 幂等一致** ✓
+**全程不调用 Zig**（运行期零 Zig 依赖 ✓）
+
+### 二、实测输出
+
+```
+ok zself 已重建（未调用 Zig）
+ok zast 已重建
+ok zdiag 已重建
+ok zfmt 已重建
+ok z（统一 CLI）已重建
+ok 自举定点：两代 zself 逐字节相同
+ok hello 编译运行正确
+ok zfmt 幂等一致
+zonly: PASS —— 全部产物由已自举 zself 生成，运行期零 Zig 依赖
+```
+
+### 三、过程中修掉的一个脚本 bug
+
+step5 的 `[ -x zself.next ]` 检查在 `chmod` 之前 ⇒ 产物默认不带执行位 ⇒ 脚本误报"编译失败" ✗
+⇒ 与 step0 一样**先 chmod 再检查** ✓（这是"假失败"，不是真失败 ✓）
+
+### 四、至此（M3-329）
+
+**目标 (2) 达成**：Z-only 构建脚本可独立运行，产物与参考逐字节一致（定点 + hello + fmt 幂等）✓

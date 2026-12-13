@@ -55,6 +55,7 @@ ok "z（统一 CLI）已重建"
 
 # 5) 自举定点：用刚重建的 zself 再产出 zself，应逐字节相同
 "$OUT/zself" "$OUT/zself.next" @selfhost/calc.z >/dev/null
+chmod +x "$OUT/zself.next"
 [ -x "$OUT/zself.next" ] || fail "自举下一代编译失败"
 cmp -s "$OUT/zself" "$OUT/zself.next" || fail "自举定点失败（两代 zself 不同）"
 ok "自举定点：两代 zself 逐字节相同"
