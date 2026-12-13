@@ -1,0 +1,65 @@
+import std.io;
+
+// RAII first slice: direct owning aggregates are destroyed in LIFO order,
+// including early exits. Moves and explicit deinit suppress the old owner.
+struct Res {
+    id: i64
+    fn deinit(self: &mut Res) -> void {
+        io.print_int(self.id);
+        io.newline();
+    }
+}
+
+fn nested() -> void {
+    let outer = Res { id: 1 };
+    {
+        let inner = Res { id: 2 };
+    }
+}
+
+fn move_local() -> void {
+    let a = Res { id: 3 };
+    let b = a;
+}
+
+fn sink(r: Res) -> void {
+    return;
+}
+
+fn early() -> i32 {
+    let outer = Res { id: 4 };
+    if (true) {
+        let inner = Res { id: 5 };
+        return 0;
+    }
+    return 1;
+}
+
+fn make() -> Res {
+    let r = Res { id: 6 };
+    return r;
+}
+
+fn fail() -> !i32 {
+    let r = Res { id: 7 };
+    return error.raii_test;
+}
+
+fn manual() -> void {
+    var r = Res { id: 8 };
+    r.deinit();
+}
+
+fn main() -> i32 {
+    nested();
+    move_local();
+    sink(Res { id: 9 });
+    let _ = early();
+    let made = make();
+    let caught = fail() catch |e| {
+        0
+    };
+    let _ = caught;
+    manual();
+    return 0;
+}

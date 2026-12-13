@@ -1125,6 +1125,11 @@ const Checker = struct {
                 if (std.mem.startsWith(u8, n, "dyn ")) break :blk true;
                 if (self.prog.aggregates.get(n)) |agg| {
                     if (agg.kind == .class) break :blk false;
+                    // RAII: a destructor gives the aggregate linear ownership
+                    // even when all of its fields are scalar/Copy. Otherwise
+                    // `let b = a` would leave two scope-exit destructors for one
+                    // allocation and the backend ownership guard could not help.
+                    if (agg.methods.get("deinit") != null) break :blk false;
                     for (agg.fields) |f| {
                         if (!self.isCopyDepth(f.ty, depth + 1)) break :blk false;
                     }

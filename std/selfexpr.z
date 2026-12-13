@@ -6258,6 +6258,10 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                     c = cg_st_q(code, c, base + fk2); // mov [rbp-8*(base+fk2+1)],rax
                     fk2 += 1;
                 }
+                c = fe_raii_register(code, c, src, pidx, &mut err, ctx);
+                if (err) {
+                    break;
+                }
             } else if (*(sym_arr as *mut usize + pidx) == FE_VK_SLICE) {
                 // 切片形参：寄存器是 ptr，下一寄存器是 len
                 if (not cg_slot_mark(ctx, base + 2)) {
@@ -6668,11 +6672,17 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             var di: usize = *(ctx + FE_CTX_DEF_N);
             while (di > 0) {
                 di -= 1; // LIFO：后登记的先运行
-                c = fe_defer_emit(code, c, src, *(ctx + FE_CTX_DEFER + di * 2), *(ctx +
-                    FE_CTX_DEFER + di * 2 + 1), &mut err, sym_off as *mut usize, sym_len as *mut usize,
-                    &mut nsym, f_off as *mut usize, f_len as *mut usize, f_start as *mut usize,
-                    f_nparams as *mut usize, nf, call_site as *mut usize, call_to_off as *mut usize,
-                    call_to_len as *mut usize, &mut ncall, data, ctx);
+                let doff = *(ctx + FE_CTX_DEFER + di * 2);
+                if (doff >= usize_max() - FE_MAX_SYMS) {
+                    c = fe_raii_emit(code, c, src, usize_max() - doff, &mut err, call_site as *mut usize,
+                        call_to_off as *mut usize, call_to_len as *mut usize, &mut ncall, ctx);
+                } else {
+                    c = fe_defer_emit(code, c, src, doff, *(ctx + FE_CTX_DEFER + di * 2 + 1), &mut err,
+                        sym_off as *mut usize, sym_len as *mut usize, &mut nsym, f_off as *mut usize,
+                        f_len as *mut usize, f_start as *mut usize, f_nparams as *mut usize, nf,
+                        call_site as *mut usize, call_to_off as *mut usize, call_to_len as *mut usize,
+                        &mut ncall, data, ctx);
+                }
                 if (err) {
                     break;
                 }
@@ -17010,6 +17020,125 @@ fn fe_mem_free(code: *mut u8, c0: usize, ab: usize, ctx: *mut usize, err: *mut b
     return c;
 }
 
+// -- RAII（deinit 第一片） ---------------------------------------------------
+// 每个拥有所有权的结构体符号用 RLB 存一个运行时 owned 槽 + 1。结构体不会参与
+// 标量形参的 RLB 范围优化，所以这里复用它不必改变 ctx 的数字布局。隐式清理项
+// 与显式 defer 共用 LIFO 表，off = usize_max() - 符号下标作为内部条目编码。
+fn fe_deinit_fn(ctx: *mut usize, src: str, si: usize) -> usize {
+    var p: usize = 0;
+    while (p + 6 <= @len(src)) {
+        if (kw_at(src, p, "deinit")) {
+            let fi = fe_method_resolve(ctx, src, p, 6, si);
+            if (fi != usize_max()) {
+                return fi;
+            }
+            p += 6;
+        } else {
+            p += 1;
+        }
+    }
+    return usize_max();
+}
+
+fn fe_raii_disown(code: *mut u8, c0: usize, ctx: *mut usize, sym: usize) -> usize {
+    if (sym >= FE_MAX_SYMS or *(ctx + FE_CTX_RLB + sym) == 0) {
+        return c0;
+    }
+    return cg_st_imm_q(code, c0, *(ctx + FE_CTX_RLB + sym) - 1, 0);
+}
+
+fn fe_raii_register(code: *mut u8, c0: usize, src: str, sym: usize, err: *mut bool, ctx: *mut usize) -> usize {
+    var c = c0;
+    if (sym >= FE_MAX_SYMS) {
+        return c;
+    }
+    let si = *(ctx + FE_CTX_VKIND + sym);
+    if (si >= FE_MAX_STRUCTS or *(ctx + FE_CTX_ENUMS + si) != 0 or *(ctx + FE_CTX_ARR + sym) !=
+        0) {
+        return c;
+    }
+    if (fe_deinit_fn(ctx, src, si) == usize_max()) {
+        return c;
+    }
+    if (*(ctx + FE_CTX_RLB + sym) != 0) {
+        return c;
+    }
+    let flag = cg_slot_take(ctx, 1);
+    if (flag == usize_max()) {
+        *err = true;
+        return c;
+    }
+    * (ctx + FE_CTX_RLB + sym) = flag + 1;
+    let dnn = *(ctx + FE_CTX_DEF_N);
+    if (dnn >= FE_MAX_DEFERS) {
+        fe_name_it("error[E0901]: 单函数 defer/RAII 清理项预算 FE_MAX_DEFERS（=64）用尽",
+            "：带 deinit 的局部值与显式 defer 共用逆序清理表；请拆分函数");
+        * err = true;
+        return c;
+    }
+    * (ctx + FE_CTX_DEFER + dnn * 2) = usize_max() - sym;
+    * (ctx + FE_CTX_DEFER + dnn * 2 + 1) = 0;
+    * (ctx + FE_CTX_DEF_N) = dnn + 1;
+    if (*(ctx + FE_CTX_DEF_SAV) == usize_max()) {
+        let dsv = cg_slot_take(ctx, 4);
+        if (dsv == usize_max()) {
+            *err = true;
+            return c;
+        }
+        * (ctx + FE_CTX_DEF_SAV) = dsv;
+    }
+    return cg_st_imm_q(code, c, flag, 1);
+}
+
+fn fe_raii_emit(code: *mut u8, c0: usize, src: str, sym: usize, err: *mut bool, cs: *mut usize,
+    cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    if (sym >= FE_MAX_SYMS or *(ctx + FE_CTX_RLB + sym) == 0) {
+        return c;
+    }
+    let flag = *(ctx + FE_CTX_RLB + sym) - 1;
+    c = cg_ld_q(code, c, flag);
+    c = cg_test_rax(code, c);
+    let jskip = c;
+    c = cg_jcc(code, c, 0x84); // owned == 0：已 move / 已显式 deinit / 未初始化
+    c = cg_st_imm_q(code, c, flag, 0); // 先消费，防止清理路径重复进入
+    c = cg_fslot(code, c, 0x48, 0x8d, 7, *(ctx + FE_CTX_VBASE + sym)); // lea rdi,[rbp-self]
+    let fi = fe_deinit_fn(ctx, src, *(ctx + FE_CTX_VKIND + sym));
+    if (fi == usize_max() or *nc >= FE_MAX_CALLS) {
+        fe_name_it("error[E0901]: RAII deinit 目标或调用重定位表不可用",
+            "：结构体的 `fn deinit(self: &mut T) -> void` 必须先脱糖并登记");
+        * err = true;
+        return c;
+    }
+    * (ctx + FE_CTX_CALLSRET + *nc) = 0; // deinit 返回 void，没有 sret 目标
+    * (cs + *nc) = c;
+    * (cto + *nc) = *(ctx + FE_CTX_FN_O + fi);
+    * (ctl + *nc) = *(ctx + FE_CTX_FN_L + fi);
+    * nc += 1;
+    * (code + c) = 0xe8;
+    put32le(code, c + 1, 0);
+    c += 5;
+    cg_patch_rel32(code, jskip + 2, c);
+    return c;
+}
+
+fn fe_raii_block_exit(code: *mut u8, c0: usize, src: str, base: usize, err: *mut bool, cs: *mut usize,
+    cto: *mut usize, ctl: *mut usize, nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    var i = *(ctx + FE_CTX_DEF_N);
+    while (i > base) {
+        i -= 1;
+        let off = *(ctx + FE_CTX_DEFER + i * 2);
+        if (off >= usize_max() - FE_MAX_SYMS) {
+            c = fe_raii_emit(code, c, src, usize_max() - off, err, cs, cto, ctl, nc, ctx);
+            if (*err) {
+                return c;
+            }
+        }
+    }
+    return c;
+}
+
 /// 发射一条登记下来的 `defer` 语句（源码片段 `src[off..end)`）。**只在函数尾部调用**：
 /// `p` 从这里重新解析一次该语句，形态已在 `fe_block` 的 defer 分支里校验过
 /// （`io.<fn>(…)` 或已登记、不可失败、不返回结构体的用户函数调用语句）。
@@ -24936,6 +25065,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             // 结束后**回退**两者 —— 块里声明的变量和临时槽都不泄漏到外层。
             // 自举正文里到处都是（`{ var bq = pos; … }` 这种只借用作用域的块）。
             *pos += 1; // 吃掉 `{`（fe_block 的约定：进块时已在 `{` 之后）
+            let raii_base = *(ctx + FE_CTX_DEF_N);
             let tpsc = *(ctx + FE_CTX_SLOT);
             let nssc = *ns;
             let ptdsc = *(ctx + FE_CTX_TAILD);
@@ -24953,6 +25083,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             } else {
                 fe_diag("selfexpr", "error[E0901]: 裸块语句缺 `}`", src, *pos, 1, "");
                 * err = true;
+                return c;
+            }
+            c = fe_raii_block_exit(code, c, src, raii_base, err, cs, cto, ctl, nc, ctx);
+            if (*err) {
                 return c;
             }
             * (ctx + FE_CTX_SLOT) = tpsc;
@@ -26601,6 +26735,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             * (code + (c + 1)) = 0xd2;
                             c += 2;
                         }
+                        // Returning an owning aggregate transfers ownership to the caller.
+                        c = fe_raii_disown(code, c, ctx, rsym);
                         * pos = ra;
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
@@ -28650,6 +28786,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         if (*err) {
                             return c;
                         }
+                        c = fe_raii_register(code, c, src, idx0, err, ctx);
+                        if (*err) {
+                            return c;
+                        }
                         ce_skip_ws(src, pos);
                         if (ce_peek(src, *pos) == 59) {
                             *pos += 1;
@@ -30240,6 +30380,10 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (ctx + FE_CTX_VKIND + idx3) = retid;
                         * (ctx + FE_CTX_VBASE + idx3) = base3;
                         * ns += 1;
+                        c = fe_raii_register(code, c, src, idx3, err, ctx);
+                        if (*err) {
+                            return c;
+                        }
                         // sret 指针**不在这里**进寄存器：实参里若还有调用，那个调用会把 rdx
                         // 覆盖掉（结构体就写到垃圾地址上）。这里只登记目标槽，由 fe_primary
                         // 在求值完所有实参之后、`call` 之前紧贴地 `lea rdx,[…]`。
@@ -32254,6 +32398,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     * (ctx + FE_CTX_PSRET) = mth_sb;
                     * (ctx + FE_CTX_PSREG) = 1;
                 }
+                if (mth_ml == 6 and fe_ident_is(src, mth_mo, mth_ml, "deinit")) {
+                    c = fe_raii_disown(code, c, ctx, mth_sym);
+                }
                 * pos = mth_p;
                 c = fe_primary(code, c, src, pos, err, so, sl, ns, f_off, f_len, f_start, f_np,
                     nf, cs, cto, ctl, nc, ctx);
@@ -32963,6 +33110,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
         // （`let x = o.inner;` / `let y = p.inner;`）。按 N 个槽整段拷贝并登记 VKIND，
         // 之后的字段访问/方法调用与普通结构体变量完全同形。
         if (is_let and cop == 0 and vl > 0 and not opt_ann) {
+            let rhs_start = *pos;
             var sinfo = [4]usize{ 0, 0, 0, 0 };
             let ssi = fe_struct_chain_resolve(ctx, src, so, sl, *ns, *pos, (&mut sinfo[0]) as *mut usize);
             if (ssi != usize_max()) {
@@ -32992,6 +33140,19 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     * (ctx + FE_CTX_SW + sidx) = 0;
                     * (ctx + FE_CTX_U64W + sidx) = 0;
                     * ns += 1;
+                    c = fe_raii_register(code, c, src, sidx, err, ctx);
+                    if (*err) {
+                        return c;
+                    }
+                    // `let b = a;` moves the aggregate: destination now owns the
+                    // value, source's scope-exit destructor is disabled.
+                    let re = sx_scan_ident(src, rhs_start);
+                    if (re == sq) {
+                        let rsym = fe_sym_find(so, sl, sidx, src, rhs_start, re - rhs_start);
+                        if (rsym != usize_max()) {
+                            c = fe_raii_disown(code, c, ctx, rsym);
+                        }
+                    }
                     * pos = sq + 1;
                     continue;
                 }

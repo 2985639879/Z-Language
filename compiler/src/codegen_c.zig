@@ -348,6 +348,10 @@ const Local = struct {
     /// only the loops entered *after* the declaration (the value is
     /// re-initialized each time the declaring enclosing loop iterates).
     decl_loop_depth: u32 = 0,
+    /// RAII: an owning local/parameter clears this flag when moved or manually
+    /// deinitialized. Its scope-exit cleanup calls deinit only while still set.
+    owner_flag: ?[]const u8 = null,
+    deinit_fn: ?*FnInfo = null,
 };
 
 /// §8.4.3.4: a proven while-loop induction variable.
@@ -427,6 +431,8 @@ const Val = struct {
     /// literals, immutable locals/consts, or the current induction range).
     /// Mutable aggregates invalidate it; this keeps §8.4.3.2 proofs sound.
     range_stable: bool = false,
+    /// RAII ownership flag when this value came directly from an owning local.
+    owner_flag: ?[]const u8 = null,
 };
 
 const CURRENT_MODULE_SEP = "\x00";
@@ -1826,6 +1832,35 @@ const Self = struct {
     fn resolveMethod(self: *Self, ty: Ty, name: []const u8) ?*FnInfo {
         const agg = self.aggForTy(ty) orelse return null;
         return agg.methods.get(name);
+    }
+
+    /// A destructor is the conventional `fn deinit(self: &mut T) -> void`.
+    /// Other methods merely named `deinit` keep their ordinary call semantics.
+    fn deinitMethod(self: *Self, ty: Ty) ?*FnInfo {
+        const f = self.resolveMethod(ty, "deinit") orelse return null;
+        if (!isVoid(f.ret) or f.params.len != 1 or !f.params[0].is_self) return null;
+        const self_ty = f.params[0].ty;
+        return switch (self_ty) {
+            .ptr => |p| if (p.mutable and tyEql(p.child.*, ty)) f else null,
+            else => null,
+        };
+    }
+
+    fn consumeOwner(self: *Self, buf: *Buf, v: Val, consumed_ty: Ty) !void {
+        if (self.deinitMethod(consumed_ty) == null) return;
+        if (v.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
+    }
+
+    fn trackOwnedLocal(self: *Self, buf: *Buf, name: []const u8, cname: []const u8, ty: Ty) !void {
+        const f = self.deinitMethod(ty) orelse return;
+        const flag = try self.tmp("z_own");
+        try self.line(buf, "bool {s} = true;", .{flag});
+        if (self.localPtr(name)) |loc| {
+            loc.owner_flag = flag;
+            loc.deinit_fn = f;
+        }
+        const code = try self.fmt("if ({s}) {s}(&({s}));", .{ flag, f.c_name, cname });
+        try self.defer_stack.append(.{ .scope = self.scope_seq, .code = code });
     }
 
     fn findEnumByVariant(self: *Self, name: []const u8) ?*EnumInfoC {
@@ -4918,7 +4953,7 @@ const Self = struct {
             },
             .ident => |x| {
                 if (self.lookupLocal(x.name)) |loc| {
-                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true, .raw_array = loc.raw_array, .err_payload = loc.err_payload };
+                    var v = Val{ .text = loc.cname, .ty = loc.ty, .lvalue = loc.mutable, .field_ranges = loc.field_ranges, .stable = true, .raw_array = loc.raw_array, .err_payload = loc.err_payload, .owner_flag = loc.owner_flag };
                     v.rmin = loc.rmin;
                     v.rmax = loc.rmax;
                     v.range_stable = loc.invariant_ranges or (!loc.mutable and loc.field_ranges == null);
@@ -5147,6 +5182,7 @@ const Self = struct {
                             .stable = objv.stable,
                         };
                         fv.range_stable = objv.range_stable;
+                        fv.owner_flag = objv.owner_flag;
                         return fv;
                     }
                 }
@@ -5178,6 +5214,7 @@ const Self = struct {
         v.range_stable = objv.range_stable;
         // Field access on a stable base is still a single-evaluation lvalue.
         v.stable = objv.stable and obj_lvalue;
+        v.owner_flag = objv.owner_flag;
         return v;
     }
 
@@ -5859,6 +5896,7 @@ const Self = struct {
                 return self.cgErr("E0901", fld.span, "codegen: unknown field '{s}' on '{s}'", .{ fld.name, a.name });
             const raw_fld = try self.expr(buf, fld.value, fld_info.ty);
             const fv = try self.coerce(raw_fld, fld_info.ty);
+            try self.consumeOwner(buf, raw_fld, fld_info.ty);
             if (fv.known) |kv| {
                 if (range_map == null) {
                     const m = try self.alloc.create(RangeMap);
@@ -6037,6 +6075,7 @@ const Self = struct {
             for (elems, 0..) |el, i| {
                 const raw_el = try self.expr(buf, el, elem_ty);
                 const ev = try self.coerce(raw_el, elem_ty);
+                try self.consumeOwner(buf, raw_el, elem_ty);
                 if (ev.rmin != null and ev.rmax != null) {
                     const lo = ev.rmin.?;
                     const hi = ev.rmax.?;
@@ -6100,6 +6139,7 @@ const Self = struct {
             const pty = variant.payload orelse
                 return self.cgErr("E0901", ast.exprSpan(e), "codegen: variant '.{s}' has no payload", .{name});
             const v = try self.expr(buf, pv, pty);
+            try self.consumeOwner(buf, v, pty);
             return .{
                 .text = try self.fmt("({s}){{ .tag = {s}, .u = {{ .{s} = {s} }} }}", .{
                     en_info.c_name, tag_name, try self.cIdent(variant.name), v.text,
@@ -6140,6 +6180,7 @@ const Self = struct {
                 try self.propagate(buf, v);
             } else if (result_slot) |slot| {
                 const cv = if (expect) |et| try self.coerce(v, et) else v;
+                try self.consumeOwner(buf, v, v.ty);
                 try self.line(buf, "{s} = {s};", .{ slot, cv.text });
             } else {
                 try self.line(buf, "(void)({s});", .{v.text});
@@ -6706,6 +6747,7 @@ const Self = struct {
             const expect_ty = try self.tyFromRef(prm.ty);
             const raw_arg = try self.expr(buf, args[arg_idx], expect_ty);
             const av = try self.coerce(raw_arg, expect_ty);
+            try self.consumeOwner(buf, raw_arg, expect_ty);
             try out.writer().print(", {s}", .{av.text});
             arg_idx += 1;
         }
@@ -6736,7 +6778,9 @@ const Self = struct {
             if (i >= args.len) {
                 return self.cgErr("E0901", ast.exprSpan(at), "codegen: too few arguments for indirect call", .{});
             }
-            const av = try self.coerce(try self.expr(buf, args[i], p), p);
+            const raw_arg = try self.expr(buf, args[i], p);
+            const av = try self.coerce(raw_arg, p);
+            try self.consumeOwner(buf, raw_arg, p);
             if (i != 0) try out.appendSlice(", ");
             try out.appendSlice(av.text);
             i += 1;
@@ -6867,6 +6911,18 @@ const Self = struct {
             if (p.is_self) {
                 const recv = maybe_recv orelse
                     return self.cgErr("E0901", ast.exprSpan(at), "codegen: method '{s}' needs a receiver", .{f.decl.name});
+                if (self.deinitMethod(recv.recv.ty)) |dt| {
+                    if (dt == f) {
+                        // Compatibility with existing manual memory management:
+                        // an explicit destructor consumes the value immediately,
+                        // so the scope-exit guard must not run it a second time.
+                        if (recv.recv.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
+                    } else {
+                        try self.consumeOwner(buf, recv.recv, p.ty);
+                    }
+                } else {
+                    try self.consumeOwner(buf, recv.recv, p.ty);
+                }
                 const self_arg = try self.selfArgText(buf, p.ty, recv);
                 if (!first) try out.appendSlice(", ");
                 try out.appendSlice(self_arg);
@@ -6878,6 +6934,7 @@ const Self = struct {
             }
             const raw_arg = try self.expr(buf, args[arg_idx], p.ty);
             const av = try self.coerce(raw_arg, p.ty);
+            try self.consumeOwner(buf, raw_arg, p.ty);
             arg_idx += 1;
             if (!first) try out.appendSlice(", ");
             try out.appendSlice(av.text);
@@ -7100,6 +7157,7 @@ const Self = struct {
                 try fields.append(.{ .name = "self", .ty = sp.ty, .text = ptr_text });
             } else {
                 const cv = try self.coerce(r, sp.ty);
+                try self.consumeOwner(buf, r, sp.ty);
                 try fields.append(.{ .name = "self", .ty = sp.ty, .text = cv.text });
             }
         }
@@ -7111,6 +7169,7 @@ const Self = struct {
             }
             const raw_arg = try self.expr(buf, call.args[arg_idx], p2.ty);
             const cv = try self.coerce(raw_arg, p2.ty);
+            try self.consumeOwner(buf, raw_arg, p2.ty);
             try fields.append(.{ .name = try self.fmt("a{d}", .{arg_idx}), .ty = p2.ty, .text = cv.text });
             arg_idx += 1;
         }
@@ -7269,6 +7328,7 @@ const Self = struct {
                     initv = try self.expr(buf, init_e, declared_ty orelse raw_ty orelse infer_expect);
                     self.raw_array_init = false;
                     if (isUnknown(ty)) ty = initv.?.ty;
+                    try self.consumeOwner(buf, initv.?, ty);
                 }
                 if (std.mem.eql(u8, x.name, "_") or isVoid(ty)) {
                     // `let _ = expr;` (wildcard, any type) and void-typed
@@ -7301,6 +7361,7 @@ const Self = struct {
                     // that into the generated C's warning stream.
                     try self.line(buf, "(void){s};", .{cname});
                     try self.registerLocal(x.name, cname, ty, x.is_var);
+                    try self.trackOwnedLocal(buf, x.name, cname, ty);
                     if (raw_local and ty == .array) {
                         if (self.scopes.items.len != 0) {
                             const top = &self.scopes.items[self.scopes.items.len - 1];
@@ -7352,7 +7413,18 @@ const Self = struct {
                 const root = self.rootLocalName(x.target);
                 if (root) |nm| self.invalidateGuardFacts(nm);
                 if (x.op == .assign) {
+                    try self.consumeOwner(buf, raw_val, target.ty);
+                    if (x.target.* == .ident) {
+                        if (self.localPtr(x.target.ident.name)) |loc| {
+                            if (loc.owner_flag != null and loc.deinit_fn != null) {
+                                try self.line(buf, "if ({s}) {s}(&({s}));", .{ loc.owner_flag.?, loc.deinit_fn.?.c_name, loc.cname });
+                            }
+                        }
+                    }
                     try self.line(buf, "{s} = {s};", .{ target.text, val.text });
+                    if (x.target.* == .ident) {
+                        if (target.owner_flag) |flag| try self.line(buf, "{s} = true;", .{flag});
+                    }
                     if (root) |nm| {
                         const direct = switch (x.target.*) {
                             .ident => true,
@@ -7390,6 +7462,7 @@ const Self = struct {
                         expect_ty = self.fn_ret;
                     }
                     const v = try self.expr(buf, ve, expect_ty);
+                    try self.consumeOwner(buf, v, v.ty);
                     try self.emitReturnValue(buf, v);
                 } else {
                     try self.emitDefersAll(buf);
@@ -7933,6 +8006,7 @@ const Self = struct {
         try self.line(&buf, "{s} {{", .{try self.cFnSignature(f.ret, f.c_name, params)});
         for (f.params) |p| {
             try self.registerLocal(p.name, p.cname, p.ty, false);
+            try self.trackOwnedLocal(&buf, p.name, p.cname, p.ty);
             // Unused parameters are a user-code concern (checker/lint); do not
             // leak -Wunused-parameter into the generated C's warning stream.
             try self.line(&buf, "(void){s};", .{p.cname});
@@ -7953,6 +8027,7 @@ const Self = struct {
                 expect_ty = f.ret;
             }
             const v = try self.expr(&buf, tail, expect_ty);
+            try self.consumeOwner(&buf, v, v.ty);
             try self.emitReturnValue(&buf, v);
             tail_returned = true;
         }

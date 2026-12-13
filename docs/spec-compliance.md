@@ -17390,3 +17390,38 @@ step5 的 `[ -x zself.next ]` 检查在 `chmod` 之前 ⇒ 产物默认不带执
 | 4. 大程序编译速度 | 自举编译 **1.371s → 0.895s**（**降 34.7%**）✅ |
 
 **全程门禁与自举三阶段全绿** ✓（每项都有同分钟交错 A/B 实测为据 ✓）
+
+## 附 706：M3-335（2026-12-13）— **RAII 第一片**：带 `deinit` 方法的结构体**离开作用域自动析构**（Rust 式所有权，无 tracing GC）
+
+### 一、调查
+
+C 后端 `codegen_c.zig` 的 `defer_stack` 已统一覆盖**块尾/return/error/break/continue** ⇒ 析构作为 **guarded cleanup** 复用此栈 ✓
+
+### 二、实现
+
+- `checker.zig`：带 `deinit` 的聚合**非 Copy**（按所有权 ✓）
+- `codegen_c.zig`：直接拥有的局部/值参数生成 **owned 标志**，**LIFO 析构**；move/显式 `deinit`/return move 撤销旧 owner；重赋值先清旧值 ✓
+- `std/selfexpr.z`：`--cc=self` 同步实现 guarded LIFO/裸块/统一早退 ✓
+- 新增 `tests/cases/raii.z` + `.expected` ✓
+
+### 三、实测（双通道一致）
+
+| 用例 | 输出 |
+|---|---|
+| 嵌套、move、参数、return/error 早退、factory、显式 deinit | **2 1 3 9 5 4 7 8 6**（每值一行，两通道一致）✅ |
+| 最小用例 | **1** ✅ |
+| `E0302` 移动后使用 | **正确拒绝** ✅ |
+
+### 四、验收
+
+| 项 | 结果 |
+|---|---|
+| checker / codegen 单测 | 420/420、63/63 ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 三阶段自举 | stage1/2/3 rc=0 且 **stage2 == stage3** ✅ |
+| `fmt_check` / `docs_check` | OK(427) / PASS ✅ |
+
+### 五、边界（如实）
+
+**本切片验证"直接拥有值"的自动析构** ✓
+**尚未做**：嵌套字段/容器元素**递归析构**、未绑定临时值、`optional`/`error` payload 的自动析构 ✗（后续切片）
