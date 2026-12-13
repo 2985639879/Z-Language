@@ -4482,6 +4482,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
     }
     * (ctx + FE_CTX_DYN_NIF) = *(dyn_meta + FE_DYN_META_SIZE - 2);
     * (ctx + FE_CTX_DYN_NIMPL) = *(dyn_meta + FE_DYN_META_SIZE - 1);
+    // **函数定义索引**（本轮性能切片）：这里一次建好，后续所有前向定义查询都 O(函数数)，
+    // 不再每次都在 1 MiB+ 合并源码上从头扫 `fn`。
+    fe_fn_cache_build(ctx, src);
     var drj: usize = 0;
     while (drj < *(ctx + FE_CTX_DYN_NIF)) {
         let dro = fe_dyn_relocate_span(src, src1, *(ctx + FE_CTX_DYN_META + FE_DYN_IF_O + drj),
@@ -4559,7 +4562,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 34) {
+        FE_CTX_SCOPE_D + 35) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4605,7 +4608,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 34) {
+        FE_CTX_SCOPE_D + 35) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -6865,7 +6868,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         let csm = *(ctx + FE_CTX_CALLSRET + ci);
         var src_ret = ret_r;
         if (csm != 1 and ret_r != usize_max()) {
-            if (fe_fn_ret_scalar_src(src, to, tl)) {
+            if (fe_fn_ret_scalar_src(ctx, src, to, tl)) {
                 src_ret = usize_max();
             } else if (*(ctx + FE_CTX_FN_F + fi) == 0) {
                 src_ret = fe_fn_struct_ret_src(ctx, src, to, tl);
@@ -7560,13 +7563,19 @@ const FE_CTX_DYNS: usize = 130368;
 const FE_CTX_SCOPE_D: usize = 131392; // = FE_CTX_DYNS + FE_MAX_SYMS
 /// **scope 取消（M3-288 并发切片）**：按深度登记的两张小表（不占具名常量 ——
 /// 声明级 parser 的定宽 dump 表正好 1024 条，这里是 `FE_CTX_SCOPE_D` 之后的
-/// 裸偏移量；改它们时同步改断言里的 `FE_CTX_SIZE = FE_CTX_SCOPE_D + 33`）：
+/// 裸偏移量；改它们时同步改断言里的 `FE_CTX_SIZE = FE_CTX_SCOPE_D + 35`）：
 ///   SJ[d]（偏移 = FE_CTX_SCOPE_D + 1 + d，d ∈ 0..16）：第 d 层 scope 体内
 ///   `return error.X;` 那条 `jmp join_loop` 的待回填代码偏移（usize_max = 没有）；
 ///   SE[d]（偏移 = FE_CTX_SCOPE_D + 17 + d）：本层有没有 error 返回（1 = 有，
 ///   scope 出口才发 `test r9d,r9d` 分流块）。每层独立 ⇒ 嵌套 scope 各有一份。
 const FE_CTX_STATIC_SLOTS: usize = 131425;
-const FE_CTX_SIZE: usize = 131426; // = FE_CTX_SCOPE_D + 1 + 16 + 16 + 1 = FE_CTX_SCOPE_D + 34
+/// **函数定义索引指针**（本轮性能切片）：一次编译的完整源码上扫描出的 `fn NAME(` 缓存。
+/// 布局：[0] = 个数，[1..1+FE_MAX_FNS) = 名字 off，[1+FE_MAX_FNS..) = 名字 len。
+/// `fe_find_fn_def` / `fe_src_has_fn_named` 原先每次调用都在 1 MiB+ 合并源码上从头扫描；
+/// 编 `z.z` 时这条 O(源码 × 调用点) 成本演变成主 CPU 热点（实测采样 ~75% 都在它/`kw_at`）。
+/// 指针放在 ctx 尾部，不改任何既有偏移。
+const FE_CTX_FN_CACHE: usize = 131426;
+const FE_CTX_SIZE: usize = 131427; // = FE_CTX_SCOPE_D + 34 + 1（新增 FN_CACHE 指针槽）
 const FE_VK_DYN: usize = 246;
 /// VKIND 取值：**可空 dyn** `?dyn Iface`（三槽：VBASE = tag、+1 = data、+2 = vtable 指针）。
 /// interface 下标 + 1 存在 DYNS；`if (x) |s|` 解包出一个普通 FE_VK_DYN 绑定。
@@ -8426,6 +8435,88 @@ fn fe_ctx_zero() -> [*]usize {
     return raw as [*]usize;
 }
 
+/// 在完整合并源码上扫描一遍所有顶层 `fn NAME(`，把名字 off/len 存进堆缓存。
+/// 调用方把缓存指针登记进 `FE_CTX_FN_CACHE`。扫描跳过空白 / 注释 / 字符串，不会把
+/// 注释里的 `fn x(` 误登记；上限是 `FE_MAX_FNS`，超出只截断缓存（同一条源码超上限
+/// 后面已有其它显式预算诊断路径）。
+fn fe_fn_cache_build(ctx: *mut usize, src: str) -> void {
+    var cap_raw = mem.heap_alloc((1 + FE_MAX_FNS * 2) * 8) catch |e| {
+        *(ctx + FE_CTX_FN_CACHE) = 0;
+        return;
+    };
+    let tab: *mut usize = cap_raw as *mut usize;
+    var n: usize = 0;
+    var p: usize = 0;
+    while (p < @len(src)) {
+        let nz = ce_skip_noise_at(src, p);
+        if (nz != p) {
+            p = nz;
+            continue;
+        }
+        if (not kw_at(src, p, "fn")) {
+            p += 1;
+            continue;
+        }
+        var q = p + 2;
+        ce_skip_ws(src, &mut q);
+        let no = q;
+        let ne = sx_scan_ident(src, q);
+        if (ne == no) {
+            p += 2;
+            continue;
+        }
+        var r = ne;
+        while (r < @len(src) and (src[r] == 32 or src[r] == 9)) {
+            r += 1;
+        }
+        if (r < @len(src) and src[r] == 40) {
+            if (n < FE_MAX_FNS) {
+                *(tab + 1 + n) = no;
+                * (tab + 1 + FE_MAX_FNS + n) = ne - no;
+                n += 1;
+            }
+        }
+        p = ne;
+    }
+    * (tab + 0) = n;
+    * (ctx + FE_CTX_FN_CACHE) = tab as usize;
+}
+
+/// 缓存命中时返回 `fn NAME(` 的**名字偏移**（与旧的全源码扫描返回值完全一致）。
+fn fe_find_fn_def_cached(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    if (len == 0) {
+        return usize_max();
+    }
+    let raw = *(ctx + FE_CTX_FN_CACHE);
+    if (raw == 0) {
+        // 索引分配失败不能改变语言语义：退回旧的完整源码扫描（慢，但结果相同）。
+        return fe_find_fn_def(src, off, len);
+    }
+    let tab: *mut usize = raw as *mut usize;
+    let n = *(tab + 0);
+    var i: usize = 0;
+    while (i < n) {
+        let fl = *(tab + 1 + FE_MAX_FNS + i);
+        if (fl == len and str_eq_at(src, *(tab + 1 + i), off, len)) {
+            let fo = *(tab + 1 + i);
+            var s2 = fo + len;
+            while (s2 < @len(src) and (src[s2] == 32 or src[s2] == 9 or is_line_end(src[s2]))) {
+                s2 += 1;
+            }
+            if (s2 < @len(src) and src[s2] == 40) {
+                return fo;
+            }
+        }
+        i += 1;
+    }
+    return usize_max();
+}
+
+/// 缓存版 `fe_src_has_fn_named`：语义等价于“源码里存在名为该片段的函数定义”。
+fn fe_src_has_fn_named_cached(ctx: *mut usize, src: str, off: usize, len: usize) -> bool {
+    return fe_find_fn_def_cached(ctx, src, off, len) != usize_max();
+}
+
 fn fe_sym_find(so: *mut usize, sl: *mut usize, ns: usize, src: str, off: usize, len: usize) -> usize {
     // **同名遮蔽取内层**（M3-288 第 88 轮）：变量按"后登记"覆盖先登记（块作用域的自然
     // 语义）。以前返回**第一个**匹配，于是内层同名变量（或与外层同名的局部）会解析到
@@ -9187,7 +9278,7 @@ fn fe_fn_struct_ret(ctx: *mut usize, src: str, off: usize, len: usize) -> usize 
 /// 只回答**不可失败、返回非枚举结构体**的情形：可失败（`!T` / `Set!T`）的 ABI 是另一条
 /// （sret 指针走 r8），这里一律返回 usize_max() 让调用点按既有路径具名拒绝，绝不猜。
 fn fe_fn_struct_ret_src(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
-    let d = fe_find_fn_def(src, off, len);
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return usize_max();
     }
@@ -9227,8 +9318,8 @@ fn fe_fn_struct_ret_src(ctx: *mut usize, src: str, off: usize, len: usize) -> us
 
 /// 从函数声明文本确认“确定的标量返回”（bool/char/void/整数/f64/str）。
 /// 用于回填终审排除标量，不信任可能被后续条目覆盖的 FN_F。
-fn fe_fn_ret_scalar_src(src: str, off: usize, len: usize) -> bool {
-    let d = fe_find_fn_def(src, off, len);
+fn fe_fn_ret_scalar_src(ctx: *mut usize, src: str, off: usize, len: usize) -> bool {
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return false;
     }
@@ -9492,8 +9583,8 @@ fn fe_arr_type_at(src: str, q: usize, end: *mut usize, isu8: *mut bool, eoff: *m
 /// 被调方是不是**定长数组返回**（`-> [N]T`）：返回 N；否则 usize_max()。
 /// 为什么不查函数表：数组返回不登记在 FN_* 里（FN_R 是 struct 池下标），而自举里被调方
 /// 常常定义在**调用点之后**（`compile_prog_exit` 调 `ce_zero_usize`）→ 扫源码定义。
-fn fe_fn_ret_array(src: str, off: usize, len: usize, isu8: *mut bool) -> usize {
-    let d = fe_find_fn_def(src, off, len);
+fn fe_fn_ret_array(ctx: *mut usize, src: str, off: usize, len: usize, isu8: *mut bool) -> usize {
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return usize_max();
     }
@@ -9533,8 +9624,8 @@ fn fe_fn_ret_array(src: str, off: usize, len: usize, isu8: *mut bool) -> usize {
 /// 标量），而这条**数组返回**路径只写了 ARR/SW/ELEM，没有元素类型 —— 于是 `p[0] > p[1]`
 /// 又退回按位模式的整数比较（同一个静默错值：负数的顺序反转）。行走判据与
 /// `fe_fn_ret_array` **完全同一条**（`fe_skip_pair` 跳形参表、`->`、`fe_arr_type_at` 认 `[N]T`）。
-fn fe_fn_ret_elem(src: str, off: usize, len: usize) -> usize {
-    let d = fe_find_fn_def(src, off, len);
+fn fe_fn_ret_elem(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return 0;
     }
@@ -9583,7 +9674,7 @@ fn fe_fn_param_is_str(ctx: *mut usize, src: str, off: usize, len: usize, k: usiz
     if (fdef == usize_max()) {
         // **前向调用**（M3-288）：定义在调用点之后 → FN 表里还没有它，
         // 直接回到源码里找 `fn NAME(` 的定义处。
-        fdef = fe_find_fn_def(src, off, len);
+        fdef = fe_find_fn_def_cached(ctx, src, off, len);
         if (fdef == usize_max()) {
             return 0; // 找不到定义：按"不是 str"处理（调用方继续具名拒绝）
         }
@@ -9689,7 +9780,7 @@ fn fe_fn_param_ty_code(ctx: *mut usize, src: str, off: usize, len: usize, k: usi
         i += 1;
     }
     if (fdef == usize_max()) {
-        fdef = fe_find_fn_def(src, off, len);
+        fdef = fe_find_fn_def_cached(ctx, src, off, len);
         if (fdef == usize_max()) {
             return 0;
         }
@@ -9777,7 +9868,7 @@ fn fe_fn_param_dyn(ctx: *mut usize, src: str, off: usize, len: usize, k: usize) 
         i += 1;
     }
     if (fdef == usize_max()) {
-        fdef = fe_find_fn_def(src, off, len);
+        fdef = fe_find_fn_def_cached(ctx, src, off, len);
         if (fdef == usize_max()) {
             return 0;
         }
@@ -10379,8 +10470,8 @@ fn fe_annot_is_u64(src: str, from: usize, to: usize) -> bool {
 /// `let t = f();`（f 返回 `?X`）绑定时要把这一格写进可选值符号的 `SW`，
 /// 否则 `if (t) |v|` 的 `v` 不知道自己是 f64 ⇒ `v as i64` 会把**位模式**当整数
 /// （实测 `max_f64=4616189618054758400` 而不是 `4` —— 正是这条缺口）。
-fn fe_fn_ret_opt_wcode(src: str, off: usize, len: usize) -> usize {
-    let d = fe_find_fn_def(src, off, len);
+fn fe_fn_ret_opt_wcode(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return 0;
     }
@@ -12751,7 +12842,7 @@ fn fe_fn_ret_str1(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     // 回落到源码定义（与 fe_fn_param_is_str / fe_fn_ret_array 同一个判据）：
     // 只认**不可失败**的 `-> str`（可失败 `Set!str` / `!str` 的值通道是双通道 ABI，
     // 由 catch/try 分支专门处理；这里回答 0 保持原有行为）。
-    let d = fe_find_fn_def(src, off, len);
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         return 0;
     }
@@ -23399,7 +23490,7 @@ fn fe_struct_lit_fill(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: 
                         ce_skip_ws(src, &mut ucq);
                         if (uca > uco and ucq < @len(src) and src[ucq] == 40) {
                             var ucu8 = false;
-                            let ucn = fe_fn_ret_array(src, uco, uca - uco, &mut ucu8);
+                            let ucn = fe_fn_ret_array(ctx, src, uco, uca - uco, &mut ucu8);
                             if (ucn == farr0 and ucu8 and fe_sym_find(so, sl, *ns, src, uco, uca
                                 - uco) == usize_max() and fe_fn_fallible(ctx, src, uco, uca - uco)
                                 != 1) {
@@ -24986,8 +25077,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
             // `-> ?str`：rax=ptr、rdx=len、r11=tag（0=null/1=some）。
             if (*(ctx + FE_CTX_RETS) == 2 and *(ctx + FE_CTX_FALL) == 0 and *(ctx + FE_CTX_FN_N) >
-                0 and fe_fn_ret_opt_wcode(src, *(ctx + FE_CTX_FN_O + *(ctx + FE_CTX_FN_N) - 1), *(
-                ctx + FE_CTX_FN_L + *(ctx + FE_CTX_FN_N) - 1)) == 257) {
+                0 and fe_fn_ret_opt_wcode(ctx, src, *(ctx + FE_CTX_FN_O + *(ctx + FE_CTX_FN_N) - 1),
+                *(ctx + FE_CTX_FN_L + *(ctx + FE_CTX_FN_N) - 1)) == 257) {
                 if (kw_at(src, *pos, "null")) {
                     *pos += 4;
                     * (code + c) = 0x31; // xor eax,eax
@@ -25728,7 +25819,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     let qco = qn;
                     let qca = sx_scan_ident(src, qco);
                     var qcu8 = false;
-                    let qcn = fe_fn_ret_array(src, qco, qca - qco, &mut qcu8);
+                    let qcn = fe_fn_ret_array(ctx, src, qco, qca - qco, &mut qcu8);
                     var qcp = qca;
                     ce_skip_ws(src, &mut qcp);
                     if (qca > qco and qcp < @len(src) and src[qcp] == 40 and qcn == retn and
@@ -29787,7 +29878,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // （fe_fn_ret_array）而不是函数表。
                     var fnarr_u8: bool = false;
                     let fnarr3 = if (plain3) {
-                        fe_fn_ret_array(src, callee_o, callee_l, &mut fnarr_u8)
+                        fe_fn_ret_array(ctx, src, callee_o, callee_l, &mut fnarr_u8)
                     } else {
                         usize_max()
                     };
@@ -29824,7 +29915,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (ctx + FE_CTX_ELEM + ai3) = 0;
                         // **元素类型码**（`let p = mk();`，`mk -> [2]f64`）：这条数组返回路径
                         // 的符号 SW 也是 0，`p[0] > p[1]` 判 f64 只能靠这一格（见 FE_CTX_AELEM）。
-                        * (ctx + FE_CTX_AELEM + ai3) = fe_fn_ret_elem(src, callee_o, callee_l);
+                        * (ctx + FE_CTX_AELEM + ai3) = fe_fn_ret_elem(ctx, src, callee_o,
+                            callee_l);
                         * (ctx + FE_CTX_U64W + ai3) = 0;
                         * (ctx + FE_CTX_SW + ai3) = 0;
                         * ns += 1;
@@ -29911,8 +30003,8 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     // （槽 0 = tag、槽 1 = payload），绑成 VKIND = FE_VK_OPTL，于是
                     // `if (NAME) |v| { … }` / `NAME orelse d` / `match NAME` 的既有路径全接得上。
                     if (plain3 and isopt3) {
-                        let opt_is_str = fe_fn_ret_opt_wcode(src, callee_o, callee_l) == 257;
-                        let opt_wcode = fe_fn_ret_opt_wcode(src, callee_o, callee_l);
+                        let opt_is_str = fe_fn_ret_opt_wcode(ctx, src, callee_o, callee_l) == 257;
+                        let opt_wcode = fe_fn_ret_opt_wcode(ctx, src, callee_o, callee_l);
                         let sb3o = cg_slot_take(ctx, if (opt_is_str) {
                                 3
                         } else {
@@ -31752,7 +31844,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 // **`zrt_*` 内建例外**（M3-288 并发切片）：内建调用整体内联、**不登记**
                 // 调用点 —— `*nc` 可能保持不变，绝不能把别的调用误标成"待终审"。
                 if (fwd4 and not (cl4 > 4 and fe_slice_is(src, co4, 4, "zrt_") and not
-                    fe_src_has_fn_named(src, co4, cl4))) {
+                    fe_src_has_fn_named_cached(ctx, src, co4, cl4))) {
                     if (*nc == 0) {
                         *err = true;
                         return c;
@@ -32018,7 +32110,7 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         usize_max()) {
                         // ③ `NAME = CALL(…) ;` —— 返回值直接写进已有数组的槽块
                         var acu8 = false;
-                        let acn = fe_fn_ret_array(src, aro, arl, &mut acu8);
+                        let acn = fe_fn_ret_array(ctx, src, aro, arl, &mut acu8);
                         if (acn != usize_max() and acn == *(ctx + FE_CTX_ARR + aarr_sym) and
                             fe_sym_find(so, sl, *ns, src, aro, arl) == usize_max() and
                             fe_fn_fallible(ctx, src, aro, arl) != 1) {
@@ -35726,7 +35818,7 @@ fn fe_fn_ret_is_f64(ctx: *mut usize, src: str, off: usize, len: usize) -> bool {
         }
         i += 1;
     }
-    let d = fe_find_fn_def(src, off, len);
+    let d = fe_find_fn_def_cached(ctx, src, off, len);
     if (d == usize_max()) {
         // 本程序的源码里找不到这个函数 ⇒ 只剩 **std.core 固定面**（`import std.core` 是内置
         // 映射，core.z 的源码**不合并**进本程序）：`abs_f64` / `clamp_f64` 的返回值确实是
@@ -40170,7 +40262,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 表达式位置（`f()[0]`、`g(f())`、直接当语句）没有 → 具名拒绝，绝不
             // 让 callee 照着 rdx 里的垃圾地址写 N 个元素。
             var pguard_u8: bool = false;
-            if (psret == usize_max() and fe_fn_ret_array(src, cno, cnl, &mut pguard_u8) !=
+            if (psret == usize_max() and fe_fn_ret_array(ctx, src, cno, cnl, &mut pguard_u8) !=
                 usize_max()) {
                 fe_diag("selfexpr", "error[E0901]: 返回定长数组的函数的调用 ", src, cno, cnl,
                     " 出现在**拿不到目标空间**的位置（表达式内部 / 实参 / 直接当语句）：--cc=self 的 `-> [N]T` 用 sret 通道（调用方准备 N 格、callee 把元素写进去），只有 `let/var NAME = f();` 这一种形态会准备空间；请先绑定到变量再使用");
@@ -40195,7 +40287,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 原子操作与取消点/线程 id 落在这批名字上。判据：名字是内建、且**不是**
             // 本源码里的顶层函数（用户真定义了同名 fn 时让位给普通调用，绝不劫持）。
             if (mrecv == usize_max() and cnl > 4 and fe_slice_is(src, cno, 4, "zrt_") and not
-                fe_src_has_fn_named(src, cno, cnl)) {
+                fe_src_has_fn_named_cached(ctx, src, cno, cnl)) {
                 return fe_zrt_call(code, c0, src, pos, err, so, sl, ns, f_off, f_len, f_start,
                     f_np, nf, cs, cto, ctl, nc, ctx, cno, cnl);
             }
@@ -40773,7 +40865,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                     ce_skip_ws(src, &mut avq);
                     if (ava > avo and avq < @len(src) and src[avq] == 40) {
                         var avu8 = false;
-                        let avn = fe_fn_ret_array(src, avo, ava - avo, &mut avu8);
+                        let avn = fe_fn_ret_array(ctx, src, avo, ava - avo, &mut avu8);
                         if (avn != usize_max() and fe_sym_find(so, sl, *ns, src, avo, ava - avo)
                             == usize_max() and fe_fn_fallible(ctx, src, avo, ava - avo) != 1) {
                             let ave = fe_call_end(src, avo);
@@ -41232,7 +41324,7 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
             // 所以哪条指令先写无关紧要；这里不 clobber rax，`fe_primary` 的其余约定不变。
             if (pstr != usize_max()) {
                 if (fe_fn_ret_str1(ctx, src, cno, cnl) == 2) {
-                    if (fe_fn_ret_opt_wcode(src, cno, cnl) == 257) {
+                    if (fe_fn_ret_opt_wcode(ctx, src, cno, cnl) == 257) {
                         // `?str`：r11=tag、rax=ptr、rdx=len。
                         c = cg_fslot(code, c, 0x4c, 0x89, 3, pstr); // mov [槽0],r11
                         c = cg_st_rax(code, c, pstr + 1);
@@ -41282,7 +41374,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                 }
                 let followed_call = ek0 < @len(src) and src[ek0] == 40;
                 let followed_dot = ek0 < @len(src) and src[ek0] == 46;
-                if (not followed_call and not followed_dot and fe_src_has_fn_named(src, no, nl)) {
+                if (not followed_call and not followed_dot and fe_src_has_fn_named_cached(ctx,
+                    src, no, nl)) {
                     // **所在函数返回函数值** ⇒ 这个函数名就是一枚代码地址。
                     if (fe_enclosing_fn_returns_fnptr(src, no)) {
                         let fni2 = fe_toplevel_fn_index(src, f_off, f_len, nf, no, nl);
