@@ -699,6 +699,24 @@ fn cg_mov_rax_reg(code: *mut u8, c: usize, src: usize) -> usize {
     return c + 3;
 }
 
+/// `movsxd reg,reg32`：把 i32 的调用 ABI 低 32 位规范化为后端的 64 位精确值。
+/// SysV 只保证窄整型实参的低 32 位；直接整字搬运会保留调用方未定义的高半部。
+fn cg_movsxd_reg(code: *mut u8, c: usize, reg: usize) -> usize {
+    var rex: usize = 0x48;
+    if (reg >= 8) {
+        rex = rex | 5; // REX.R + REX.B：目的/源都是同一个扩展寄存器
+    }
+    * (code + c) = rex as u8;
+    * (code + (c + 1)) = 0x63;
+    * (code + (c + 2)) = (0xc0 | ((reg & 7) * 9)) as u8;
+    return c + 3;
+}
+
+/// 允许常驻的标量声明宽度：i32 / i64 / u64 / usize（u64 与 usize 同为 128）。
+fn ra_scalar_wok(wcode: usize) -> bool {
+    return wcode == 65 or wcode == 128 or wcode == 129;
+}
+
 /// `cmp reg, imm32`（imm32 符号扩展；调用方保证 0 <= v <= 2^31-1）。
 fn cg_cmp_reg_imm(code: *mut u8, c: usize, reg: usize, v: u32) -> usize {
     var rex: usize = 0x48;
@@ -4067,7 +4085,8 @@ fn fe_unsupported_kwlen(src: str, at: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 /// 函数体 `b0..b1`（不含外层花括号）里是否出现会让寄存器化不安全的**语句类别**。
-/// bit0 = while，bit1 = for，bit2 = defer，bit3 = spawn/detach。返回非 0 就整函数放弃。
+/// bit0 = while，bit1 = for，bit2 = defer，bit3 = spawn/detach，bit4 = match。
+/// 返回非 0 就整函数放弃（match 的主语/派发表仍直接读 VBASE 帧槽，不能给它一个未初始化的槽）。
 fn ra_body_flags(src: str, b0: usize, b1: usize) -> usize {
     var flags: usize = 0;
     var p = b0;
@@ -4085,6 +4104,8 @@ fn ra_body_flags(src: str, b0: usize, b1: usize) -> usize {
             flags = flags | 4;
         } else if (fe_kw_word(src, p, "spawn") or fe_kw_word(src, p, "detach")) {
             flags = flags | 8;
+        } else if (fe_kw_word(src, p, "match")) {
+            flags = flags | 16;
         }
         p += 1;
     }
@@ -4227,7 +4248,7 @@ fn ra_guard_lb(src: str, p0: usize, so: *mut usize, sl: *mut usize, ns: usize, c
     if (sym == usize_max()) {
         return 0;
     }
-    if (*(ctx + FE_CTX_PREG + sym) == 0 or *(ctx + FE_CTX_SW + sym) != 129) {
+    if (*(ctx + FE_CTX_PREG + sym) == 0 or not ra_scalar_wok(*(ctx + FE_CTX_SW + sym))) {
         return 0;
     }
     * out_sym = sym;
@@ -4561,8 +4582,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
-        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 35) {
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_RA_B0 !=
+        FE_CTX_FN_CACHE + 1 or FE_CTX_RA_B1 != FE_CTX_RA_B0 + 1 or FE_CTX_RA_FLAGS != FE_CTX_RA_B1 +
+        1 or FE_CTX_SIZE != FE_CTX_RA_FLAGS + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4607,8 +4629,9 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_R12BUSY != FE_CTX_PPUSH + 1 or FE_CTX_SLOTMAX != FE_CTX_R12BUSY + 1 or FE_CTX_SEID !=
         FE_CTX_SLOTMAX + 1 or FE_CTX_DYN_META != FE_CTX_SEID + FE_MAX_SYMS or FE_CTX_DYN_NIF !=
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
-        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_SIZE !=
-        FE_CTX_SCOPE_D + 35) {
+        != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_RA_B0 !=
+        FE_CTX_FN_CACHE + 1 or FE_CTX_RA_B1 != FE_CTX_RA_B0 + 1 or FE_CTX_RA_FLAGS != FE_CTX_RA_B1 +
+        1 or FE_CTX_SIZE != FE_CTX_RA_FLAGS + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -5920,6 +5943,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             ra_b1 = ra_bend - 1;
         }
         let ra_flags = ra_body_flags(src, ra_b0, ra_b1);
+        // fe_block 的**普通局部量**准入读这三格：函数体范围 + 整函数类别门禁
+        // （while/for/defer/spawn 有一个就整函数放弃，宁可不优化）。
+        * (ctx + FE_CTX_RA_B0) = ra_b0;
+        * (ctx + FE_CTX_RA_B1) = ra_b1;
+        * (ctx + FE_CTX_RA_FLAGS) = ra_flags;
         // 登记到函数表（调用点据此判断"结构体返回"还是"枚举返回"）
         let fnn2 = *(ctx + FE_CTX_FN_N);
         if (fnn2 < FE_MAX_FNS) {
@@ -6410,8 +6438,8 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                 // 这个形参从没被赋值/取址、且它是寄存器实参（preg < 4）时才做。
                 // 顺序：先保存旧值（被调方必须保留 callee-saved），再把实参搬进寄存器。
                 var ra_reg: usize = usize_max();
-                if (ra_flags == 0 and preg < FE_MAX_REGS and fe_ty_code(src, ty_p, ty_e - ty_p)
-                    == 129) {
+                let ra_wcode = fe_ty_code(src, ty_p, ty_e - ty_p);
+                if (ra_flags == 0 and preg < FE_MAX_REGS and ra_scalar_wok(ra_wcode)) {
                     if (*(ctx + FE_CTX_PRBX) == 0) {
                         ra_reg = 3; // rbx
                     } else if (*(ctx + FE_CTX_PR12) == 0) {
@@ -6438,6 +6466,13 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
                         *(ctx + FE_CTX_PR12) = 1; // r12 被形参占用：不能当二元表达式暂存
                     }
                     c = cg_mov_rr(code, c, ra_reg, cg_arg_reg(preg) as usize); // mov reg,arg
+                    // **i32 的入口规范化**：SysV 窄整型实参只保证低 32 位；调用方可能是
+                    // 外部 ABI 或非规范化来源，高 32 位是垃圾。常驻寄存器的值从此必须与
+                    // 帧槽模型同形（64 位精确值）⇒ 在搬进 rbx/r12 的同一条后面发 movsxd。
+                    // u64 / usize（128）的整字本来就是精确值，不需要动作。
+                    if (ra_wcode == 65) {
+                        c = cg_movsxd_reg(code, c, ra_reg);
+                    }
                     * (ctx + FE_CTX_PREG + pidx) = ra_reg + 1;
                 } else {
                     if (not cg_slot_mark(ctx, base + 1)) {
@@ -7575,7 +7610,12 @@ const FE_CTX_STATIC_SLOTS: usize = 131425;
 /// 编 `z.z` 时这条 O(源码 × 调用点) 成本演变成主 CPU 热点（实测采样 ~75% 都在它/`kw_at`）。
 /// 指针放在 ctx 尾部，不改任何既有偏移。
 const FE_CTX_FN_CACHE: usize = 131426;
-const FE_CTX_SIZE: usize = 131427; // = FE_CTX_SCOPE_D + 34 + 1（新增 FN_CACHE 指针槽）
+/// 当前函数体源码范围与整函数寄存器化门禁（供 fe_block 的局部量准入复用；
+/// 在 compile_fn_core 进入函数体前登记，函数之间不会串值）。
+const FE_CTX_RA_B0: usize = 131427;
+const FE_CTX_RA_B1: usize = 131428;
+const FE_CTX_RA_FLAGS: usize = 131429;
+const FE_CTX_SIZE: usize = 131430; // = FE_CTX_RA_FLAGS + 1
 const FE_VK_DYN: usize = 246;
 /// VKIND 取值：**可空 dyn** `?dyn Iface`（三槽：VBASE = tag、+1 = data、+2 = vtable 指针）。
 /// interface 下标 + 1 存在 DYNS；`if (x) |s|` 解包出一个普通 FE_VK_DYN 绑定。
@@ -33132,6 +33172,9 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             }
         }
         var sym: usize = fe_sym_find(so, sl, *ns, src, vo, vl);
+        // **寄存器化候选（本轮）**：只看"这个名字是不是全新的" —— 同名遮蔽/重声明都会
+        // 落到另一个符号行，常驻寄存器的生命周期会与槽分叉，一律不接。
+        let ra_name_fresh = sym == usize_max();
         var sym_new: bool = false;
         if (is_let or sym == usize_max()) {
             if (not is_let or fe_sym_full(*ns)) {
@@ -33303,8 +33346,26 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 }
             }
         }
+        // **普通局部量常驻（本轮扩展）——判据宁严勿宽**：
+        //   * 只接普通标量（i32/i64/u64/usize）、全新名字、非指针/聚合/可空/数组；
+        //   * 只在函数体**顶层**，此前没有任何 return（否则早期 return 会跳过保存 rbx/r12
+        //     的 push，直接弹坏栈）；此时进入这个顶层声明的所有路径都会经过 push；
+        //   * 整个函数没有 while/for/defer/spawn，且声明之后的函数体里这个名字不再被赋值、
+        //     不再被 `&` 取址（`ra_param_bad` 对局部量同样适用，扫描起点是初始化式之后）；
+        //   * 仍只分 rbx/r12 两格，满了或任何一条判不准就保留原来的帧槽路径。
+        var ra_local_reg: usize = usize_max();
+        if (is_let and cop == 0 and depth == 0 and *nrj == 0 and ra_name_fresh and sym_new and
+            not opt_ann and not init_hptr and *(ctx + FE_CTX_VKIND + sym) == usize_max() and *(ctx +
+            FE_CTX_ARR + sym) == 0 and *(ctx + FE_CTX_ELEM + sym) == 0 and ra_scalar_wok(*(ctx +
+            FE_CTX_SW + sym)) and *(ctx + FE_CTX_RA_FLAGS) == 0 and not ra_param_bad(src, *pos, *(
+            ctx + FE_CTX_RA_B1), vo, vl)) {
+            if (*(ctx + FE_CTX_PRBX) == 0) {
+                ra_local_reg = 3;
+            } else if (*(ctx + FE_CTX_PR12) == 0) {
+                ra_local_reg = 12;
+            }
+        }
         if (opt_ann) {
-            // 提升：payload ← rax，tag ← 1（some）
             let b_opt = *(ctx + FE_CTX_VBASE + sym);
             c = cg_store_slot(code, c, b_opt + 1);
             c = cg_st_imm_q(code, c, b_opt, 1);
@@ -33344,7 +33405,26 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                 return c;
             }
         } else {
-            c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + sym));
+            if (ra_local_reg != usize_max()) {
+                // 如果本函数此前还没有保存过 rbx/r12，就在这个**顶层、此前无返回点**的
+                // 声明处补保存；此后每个 return（含隐式落到末尾）都经过统一恢复段。
+                if (*(ctx + FE_CTX_PPUSH) == 0) {
+                    c = rx_push(code, c, 3); // push rbx
+                    c = rx_push(code, c, 12); // push r12（成对，16 字节对齐）
+                    * (ctx + FE_CTX_PPUSH) = 1;
+                }
+                if (ra_local_reg == 3) {
+                    *(ctx + FE_CTX_PRBX) = 1;
+                } else {
+                    *(ctx + FE_CTX_PR12) = 1;
+                }
+                c = cg_mov_rr(code, c, ra_local_reg, 0); // mov reg,rax
+                // i32 的初始化式已经过范围检查且在 64 位车道里是精确值，规范化无需重做；
+                // u64/usize/i64 同理整字直接常驻。未命中时下面才走旧的帧槽存储。
+                * (ctx + FE_CTX_PREG + sym) = ra_local_reg + 1;
+            } else {
+                c = cg_store_slot(code, c, *(ctx + FE_CTX_VBASE + sym));
+            }
         }
         // 宽值绑定（`let x = 18446744073709551615;` / `let x: u64 = …;` / `let v = u;`）：
         // 值可能落在 u64 高半区 → 给符号打标记，`fe_cmp` 对它用**无符号**比较（见 FE_CTX_U64W）。
@@ -33675,8 +33755,8 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
             }
             if (rop != 0) {
                 let rsym = fe_sym_find(so, sl, *ns, src, rp, re - rp);
-                if (rsym != usize_max() and *(ctx + FE_CTX_PREG + rsym) != 0 and *(ctx +
-                    FE_CTX_SW + rsym) == 129) {
+                if (rsym != usize_max() and *(ctx + FE_CTX_PREG + rsym) != 0 and ra_scalar_wok(*(
+                    ctx + FE_CTX_SW + rsym))) {
                     var rlit: usize = 0;
                     let rle = fe_div_lit(src, rq + rol, &mut rlit);
                     if (rle > 0 and fe_lit_ends_cmp(src, rle)) {
@@ -33691,6 +33771,19 @@ fn fe_cmp(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, s
                             rcc = 0x94; // sete
                         } else if (rop == 6) {
                             rcc = 0x95; // setne
+                        }
+                        // u64 / usize 常驻值按无符号比（`FE_CTX_U64W` 在序言按声明置位；
+                        // 窄/有符号类型走有符号 —— 字面量 ≤ 2^31-1，符号扩展比较都精确）。
+                        if (*(ctx + FE_CTX_U64W + rsym) != 0) {
+                            if (rcc == 0x9c) {
+                                rcc = 0x92;
+                            } else if (rcc == 0x9e) {
+                                rcc = 0x96;
+                            } else if (rcc == 0x9f) {
+                                rcc = 0x97;
+                            } else if (rcc == 0x9d) {
+                                rcc = 0x93;
+                            }
                         }
                         var rc = cg_cmp_reg_imm(code, c0, *(ctx + FE_CTX_PREG + rsym) - 1, rlit
                             as u32);
@@ -38476,7 +38569,7 @@ fn fe_arg_reg_direct(code: *mut u8, c0: usize, src: str, pos: *mut usize, nargs:
         return c0;
     }
     let preg = *(ctx + FE_CTX_PREG + sym);
-    if (preg == 0 or *(ctx + FE_CTX_SW + sym) != 129) {
+    if (preg == 0 or not ra_scalar_wok(*(ctx + FE_CTX_SW + sym))) {
         return c0;
     }
     var q = ne;
