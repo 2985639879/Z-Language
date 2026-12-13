@@ -6,15 +6,15 @@
 # 逐字节相同，指令数就相同。
 #
 # 判据：构建固定源码 fib35 → objdump 反汇编 → 找**自递归函数**（call 的目标正好是自己的
-# 入口）→ 从入口数到第一条 `ret`。上限 22（参考 zig cc -O2 的 z_fib 是 20 条；本后端
-# 22 条里包含 7 字节帧占位 nop 与返回路径的 5 字节 nop，各算 1 条）。
+# 入口）→ 从入口数到第一条 `ret`。上限 20（与 zig cc -O2 的 z_fib 相同；零槽函数删掉
+# 7 字节帧占位，末尾 return 的 5 字节位置直接容纳完整尾声）。
 #
-# 用法：sh tools/fib_instr_gate.sh [上限，默认 22]
+# 用法：sh tools/fib_instr_gate.sh [上限，默认 20]
 set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 2
 cd "$ROOT" || exit 2
 Z="$ROOT/zig-out/bin/z"
-LIMIT=${1:-22}
+LIMIT=${1:-20}
 if [ ! -x "$Z" ]; then
     echo "fib-instr-gate: BLOCKED ($Z missing)" >&2
     exit 2

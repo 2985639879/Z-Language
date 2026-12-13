@@ -6682,8 +6682,20 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         }
         // **恢复常驻形参的寄存器**（M3-292）：所有 return 都跳到这段起点（有 defer 时先跑
         // `defstart`），所以恢复必须放在"返回点回填目标"之前 —— 而不是 `epi` 之前。
-        let ra_restore = c;
-        if (*(ctx + FE_CTX_PPUSH) != 0) {
+        var ra_restore = c;
+        let used = *(ctx + FE_CTX_SLOTMAX); // 槽水位的**高水位**（不是最终值：见 FE_CTX_SLOTMAX）
+        // 末尾 return 的 5 字节 jmp 若正好能装下完整尾声，就原地改成尾声。
+        // 两种精确 fit：零槽 + push rbx/r12（2+1+1+1 字节），或有帧栈 + 无常驻寄存器
+        // （mov rsp,rbp + pop rbp + ret = 3+1+1 字节）。其它形态不补 nop、不挪布局。
+        var inline_tail = false;
+        if (*(ctx + FE_CTX_PE) == 0 and not has_defer and nrj > 0 and *(prj + nrj - 1) + 5 ==
+            ra_restore) {
+            if ((*(ctx + FE_CTX_PPUSH) != 0 and used == 0) or (*(ctx + FE_CTX_PPUSH) == 0 and
+                used != 0)) {
+                inline_tail = true;
+            }
+        }
+        if (*(ctx + FE_CTX_PPUSH) != 0 and not inline_tail) {
             c = rx_pop(code, c, 12); // pop r12
             c = rx_pop(code, c, 3); // pop rbx
         }
@@ -6692,16 +6704,60 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         // 即使只用两三个槽也一样 —— 大帧会把栈推到没碰过的页上（首次访问要缺页），
         // 对 `fib` 这类**深递归**尤其亏。这里改成"**实际用到的槽 + 512 字节安全边界**"，
         // 并按 16 字节对齐（`call` 前 rsp 必须 16 对齐）。上限仍是 FE_FRAME。
-        let used = *(ctx + FE_CTX_SLOTMAX); // 槽水位的**高水位**（不是最终值：见 FE_CTX_SLOTMAX）
         if (used == 0) {
-            // **零槽函数完全没有帧**：`push rbp; mov rbp,rsp; [?] sub rsp,fsz` 的 7 字节
-            // `sub` 原地改成一条 7 字节 nop（`0f 1f 80 00 00 00 00`）。不这样做的话，
-            // 即使 fsz=0 也会留一条 `sub rsp,0` —— 实测 fib 每次调用多 ~0.3 周期。
-            // 对齐：push rbp 之后 rsp%16=0；常驻寄存器用两次 push（16 字节）也仍是 0。
-            *(code + frame_patch - 3) = 0x0f;
-            * (code + frame_patch - 2) = 0x1f;
-            * (code + frame_patch - 1) = 0x80;
-            put32le(code, frame_patch, 0);
+            if (*(ctx + FE_CTX_PE) == 0) {
+                // **零槽函数删掉帧占位，不再用 7 字节 nop 补位**（M3-292）。
+                // 整个函数体统一向前搬 7 字节：已经回填的内部相对跳转，其源与目标一起移动，
+                // 位移不变；尚未回填的 call / return / overflow / rodata 站点则同步减 7。
+                // 当前函数入口不变，后续函数尚未发射，因此函数表与已完成的函数都不受影响。
+                let body_start = fn_start + 11;
+                let old_c = c;
+                var cp = body_start;
+                while (cp < old_c) {
+                    *(code + cp - 7) = *(code + cp);
+                    cp += 1;
+                }
+                c = old_c - 7;
+                ra_restore -= 7;
+                var cri: usize = 0;
+                while (cri < nrj) {
+                    *(prj + cri) = *(prj + cri) - 7;
+                    cri += 1;
+                }
+                var cci: usize = 0;
+                while (cci < ncall) {
+                    let craw = *(call_site as *mut usize + cci);
+                    var csite = craw;
+                    var cmark: usize = 0;
+                    if (craw >= 16777216) {
+                        csite = craw - 16777216;
+                        cmark = 16777216;
+                    }
+                    if (csite >= body_start and csite < old_c) {
+                        *(call_site as *mut usize + cci) = csite - 7 + cmark;
+                    }
+                    cci += 1;
+                }
+                var coi: usize = 0;
+                while (coi < *(ctx + FE_CTX_OVF_N)) {
+                    *(ctx + FE_CTX_OVF_SITES + coi) = *(ctx + FE_CTX_OVF_SITES + coi) - 7;
+                    coi += 1;
+                }
+                var cpi: usize = 0;
+                while (cpi < *(ctx + FE_CTX_NPATCH)) {
+                    let psite = *(ctx + FE_CTX_PATCH_SITES + cpi);
+                    if (psite >= body_start and psite < old_c) {
+                        *(ctx + FE_CTX_PATCH_SITES + cpi) = psite - 7;
+                    }
+                    cpi += 1;
+                }
+            } else {
+                // PE 保持既有字节布局（PE 门禁按固定序言/尾声形态检查）。
+                *(code + frame_patch - 3) = 0x0f;
+                * (code + frame_patch - 2) = 0x1f;
+                * (code + frame_patch - 1) = 0x80;
+                put32le(code, frame_patch, 0);
+            }
         } else {
             var fsz = 8 * (used + 1) + 512;
             fsz = (fsz + 15) / 16 * 16;
@@ -6719,26 +6775,44 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         // fib 这种每秒几千万次的热路径上比显式的 `mov rsp,rbp; pop rbp` 慢 ~6 ms/70M 次。
         // 零槽函数（没有 `sub rsp`）在 pop 完 callee-saved 后 rsp 已经等于 rbp，
         // 连 `mov rsp,rbp` 都可以省 —— fib 的返回路径因此和参考实现的 `pop rbp; ret` 同形。
-        if (*(ctx + FE_CTX_PE) == 1) {
-            // PE 通道的既有门禁（tests/selfhost/run.sh 的 "PE epilogue"）按字节检查
-            // "每个函数都是 leave;ret"；PE 也不跑 fib 性能门禁 —— 保持 leave 不动。
-            *(code + c) = 0xc9; // leave
-            c += 1;
-        } else {
-            if (*(ctx + FE_CTX_SLOTMAX) != 0) {
-                *(code + c) = 0x48; // mov rsp,rbp
-                * (code + (c + 1)) = 0x89;
-                * (code + (c + 2)) = 0xec;
-                c += 3;
+        if (inline_tail) {
+            let tail = ra_restore - 5;
+            if (*(ctx + FE_CTX_PPUSH) != 0) {
+                *(code + tail) = 0x41; // pop r12
+                * (code + tail + 1) = 0x5c;
+                * (code + tail + 2) = 0x5b; // pop rbx
+                * (code + tail + 3) = 0x5d; // pop rbp
+            } else {
+                *(code + tail) = 0x48; // mov rsp,rbp
+                * (code + tail + 1) = 0x89;
+                * (code + tail + 2) = 0xec;
+                * (code + tail + 3) = 0x5d; // pop rbp
             }
-            * (code + c) = 0x5d; // pop rbp
+            * (code + tail + 4) = 0xc3; // ret
+        } else {
+            if (*(ctx + FE_CTX_PE) == 1) {
+                // PE 通道的既有门禁（tests/selfhost/run.sh 的 "PE epilogue"）按字节检查
+                // "每个函数都是 leave;ret"；PE 也不跑 fib 性能门禁 —— 保持 leave 不动。
+                *(code + c) = 0xc9; // leave
+                c += 1;
+            } else {
+                if (*(ctx + FE_CTX_SLOTMAX) != 0) {
+                    *(code + c) = 0x48; // mov rsp,rbp
+                    * (code + (c + 1)) = 0x89;
+                    * (code + (c + 2)) = 0xec;
+                    c += 3;
+                }
+                * (code + c) = 0x5d; // pop rbp
+                c += 1;
+            }
+            * (code + c) = 0xc3; // ret
             c += 1;
         }
-        * (code + c) = 0xc3; // ret
-        c += 1;
         // `return` 跳到 **defer 块起点**（有 defer 时）—— 这样 defer 在每条出口上都跑一次；
-        // 没有 defer 时仍然直接跳 `epi`（leave;ret），与历史行为逐字节一致。
-        let epi_target = if (has_defer) {
+        // inline_tail 时其它出口跳到刚写进末尾 return 位置的同一份尾声。
+        let epi_target = if (inline_tail) {
+            ra_restore - 5
+        } else if (has_defer) {
             defstart
         } else {
             ra_restore
@@ -6752,6 +6826,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
             // 于是 `*(rjv + i)` 按 **1 字节**缩放 —— 自举实测：返回点 338 被截成 82，
             // 回填写到 83 处、把 `mov rax,[rbp-8]` 改成了跳转位移 ⇒ 自举产物算错。
             let site = *(prj + rji);
+            if (inline_tail and site == epi_target) {
+                // 这 5 字节已经是完整尾声，不能再当 jmp 回填。
+                rji += 1;
+                continue;
+            }
             if (epi_target == site + 5) {
                 // `jmp` 的目标就是**下一条指令**：`e9 00 00 00 00` 虽然语义上是空操作，
                 // 但实测在 fib 这种每秒执行几千万次的热路径上会被当成一次真实跳转
