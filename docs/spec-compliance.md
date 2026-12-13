@@ -17147,3 +17147,40 @@ error[E0202]: arithmetic requires numeric operands, found 'str' and 'str'
 **仍属 Zig 的（如实）**：
 1. `z fmt` 默认分派（`compiler/src/main.zig`，外部工作流编辑中 ✗ 未动）
 2. **初始 bootstrap 种子**仍需一次 Zig（固有 ✓ 保留预构建种子后**后续零 Zig** ✓）
+
+## 附 699b：M3-327（2026-12-13）— **Z-only 链重大突破**：自举产 `zself` 现在能编出 `zast`/`zdiag`/`zfmt` 且输出正确 🎯
+
+### 一、根因（实证纠正初判）
+
+`pool[2]` = `Tok`；失败语句是 `selfcheck.scan` 的 `let tk2 = t;`（结构体拷贝分支）。
+打桩现场：`ssi=2`、`sym=14`、`VKIND=2`、**`ST_NF[2]=5`** —— **Tok 表项并没有被清零** ✗
+⇒ 真正的问题是 **`fe_block_inner` 结构体拷贝分支（约 32594 行）的内联布局读取被自举 stage-2 错生成成 0** ✗
+
+**修法**：新增 **`fe_st_nslots`**（约 7678 行）**隔离结构体槽数读取**，分配目标槽与 `fe_copy_struct_chain` 两处改用 `copy_nsl` ✓
+
+### 二、**自举产物实测**（全部用自举产 zself，不是参考通道）
+
+| 项 | 结果 |
+|---|---|
+| `s2.bin` 编 `diag.z` | **backend ok** ✅ |
+| **定点** | `s2.bin == s3.bin`，SHA256 均 `4a3cfae2…` ✅ |
+| **`s3.bin` 编 `ast.z` / `diag.z` / `fmt.z`** | **全部成功** ✅（`zast`=352798、`zdiag`、`zfmt`=108079）|
+| **`zdiag` 负向输出** | **与参考 `z check` 逐字节一致** ✅ |
+| **`zast` 输出** | **与参考 `z ast` 逐字节一致** ✅ |
+| **`zfmt` 幂等** | **一致** ✅ |
+| 完整门禁 | **384 passed / 0 failed**（`FAIL` 计数 = 0，我独立跑）✅ |
+| 自举验证 | **126 / 0 / 1** ✅ |
+| 四份探针 / fmt / docs / fib | 全 PASS / OK(424) / PASS / PASS(22) ✅ |
+
+### 三、剩余（如实）
+
+- **统一 `z`（`selfhost/z.z`）编译超时**（满 CPU 30 分钟无输出 ✗ 已具名记为超时/未产出）—— 下一片
+- 备份：修复前的 `zig-out/bin/zself` 在 `/tmp/ctx/zself_default_before_fix` ✓
+
+### 四、**"全部用 z"的最新状态**
+
+| 项 | 状态 |
+|---|---|
+| 编译工具链全 Z + full parity | ✅ |
+| **自举产 zself 编出 `zast`/`zdiag`/`zfmt` 且输出正确** | ✅（本轮 🎯）|
+| 统一 `z` 由自举产 zself 编出 | ✗ 编译超时（下一片）|

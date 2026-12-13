@@ -7675,6 +7675,16 @@ fn sc_tk_start(src: str, pos: usize) -> bool {
 
 /// 当前位置是否是标识符开头。
 
+/// 结构体槽数的独立读取点。自举 stage-2 在 fe_block_inner 的结构体拷贝分支里，
+/// 直接展开 `*(ctx + FE_CTX_ST_NF + ssi)` 会把结果错生成成 0；隔离到小函数后，
+/// 与参考通道一致地读回已登记的布局（例如 Tok = 5 槽）。
+fn fe_st_nslots(ctx: *mut usize, si: usize) -> usize {
+    if (si >= FE_MAX_STRUCTS) {
+        return 0;
+    }
+    return *(ctx + FE_CTX_ST_NF + si);
+}
+
 fn fe_ctx_find_struct(ctx: *mut usize, src: str, off: usize, len: usize) -> usize {
     var i: usize = 0;
     while (i < FE_MAX_STRUCTS) {
@@ -32584,14 +32594,14 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         *err = true;
                         return c;
                     }
-                    let nsl = *(ctx + FE_CTX_ST_NF + ssi);
-                    let dsb = cg_slot_take(ctx, nsl);
+                    let copy_nsl = fe_st_nslots(ctx, ssi);
+                    let dsb = cg_slot_take(ctx, copy_nsl);
                     if (dsb == usize_max()) {
                         *err = true;
                         return c;
                     }
-                    c = fe_copy_struct_chain(code, c, ctx, (&mut sinfo[0]) as *mut usize, nsl,
-                        dsb);
+                    c = fe_copy_struct_chain(code, c, ctx, (&mut sinfo[0]) as *mut usize,
+                        copy_nsl, dsb);
                     let sidx = *ns;
                     * (so + sidx) = vo;
                     * (sl + sidx) = vl;
