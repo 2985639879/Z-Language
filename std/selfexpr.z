@@ -4584,7 +4584,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_RA_B0 !=
         FE_CTX_FN_CACHE + 1 or FE_CTX_RA_B1 != FE_CTX_RA_B0 + 1 or FE_CTX_RA_FLAGS != FE_CTX_RA_B1 +
-        1 or FE_CTX_SIZE != FE_CTX_RA_FLAGS + 1) {
+        1 or FE_CTX_RX_DISABLE != FE_CTX_RA_FLAGS + 1 or FE_CTX_SIZE != FE_CTX_RX_DISABLE + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：per-符号表 / 定宽表区首尾相接）",
             "：这是**后端自身的缺陷**（改了某个上限或插了一张表，却漏了同步常量/断言），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4631,7 +4631,7 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         FE_CTX_DYN_META + FE_DYN_META_SIZE or FE_CTX_DYN_NIMPL != FE_CTX_DYN_NIF + 1 or FE_CTX_DYNS
         != FE_CTX_DYN_NIMPL + 1 or FE_CTX_SCOPE_D != FE_CTX_DYNS + FE_MAX_SYMS or FE_CTX_RA_B0 !=
         FE_CTX_FN_CACHE + 1 or FE_CTX_RA_B1 != FE_CTX_RA_B0 + 1 or FE_CTX_RA_FLAGS != FE_CTX_RA_B1 +
-        1 or FE_CTX_SIZE != FE_CTX_RA_FLAGS + 1) {
+        1 or FE_CTX_RX_DISABLE != FE_CTX_RA_FLAGS + 1 or FE_CTX_SIZE != FE_CTX_RX_DISABLE + 1) {
         fe_name_it("error[E0901]: --cc=self 内部不变量失败（ctx 布局断言：数据段/重定位区必须整体落在定宽表区之后）",
             "：这是**后端自身的缺陷**（插表/抬上限时漏了同步常量），不是你的程序有问题。请把这句话报给工具链维护者；`zig build test` 会指出是哪条等式不成立");
         mem.heap_free(data_raw, 8192);
@@ -4707,6 +4707,11 @@ fn compile_fn_core(out_path: str, src0: str, pe_mode: bool) -> usize {
         dvi += 1;
     }
     * (ctx + FE_CTX_SLOT) = 0;
+    // rx_while 提升禁用判据整次编译只算一次：它不随函数/语句变化，
+    // 而旧实现每条 while 都在完整合并源码上做最多两遍全源码关键字扫描。
+    if (fe_src_has_word(src, "zrt_static_slot") or fe_src_has_word(src, "process.proc_")) {
+        *(ctx + FE_CTX_RX_DISABLE) = 1;
+    }
     let pe_f: usize = if (pe_mode) {
         1
     } else {
@@ -7694,7 +7699,10 @@ const FE_CTX_FN_CACHE: usize = 131426;
 const FE_CTX_RA_B0: usize = 131427;
 const FE_CTX_RA_B1: usize = 131428;
 const FE_CTX_RA_FLAGS: usize = 131429;
-const FE_CTX_SIZE: usize = 131430; // = FE_CTX_RA_FLAGS + 1
+/// 整次编译不变的循环提升禁用原因（静态槽 / 初始 rsp 占用 callee-saved 寄存器）。
+/// 只在 compile_fn_core 入口按完整源码计算一次，不能随每条 while 重复全源码扫描。
+const FE_CTX_RX_DISABLE: usize = 131430;
+const FE_CTX_SIZE: usize = 131431; // = FE_CTX_RX_DISABLE + 1
 const FE_VK_DYN: usize = 246;
 /// VKIND 取值：**可空 dyn** `?dyn Iface`（三槽：VBASE = tag、+1 = data、+2 = vtable 指针）。
 /// interface 下标 + 1 存在 DYNS；`if (x) |s|` 解包出一个普通 FE_VK_DYN 绑定。
@@ -21911,8 +21919,7 @@ fn rx_try_while(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut u
 
 fn rx_try_while_inner(code: *mut u8, c0: usize, src: str, posp: *mut usize, cp: *mut usize, ctx:
     *mut usize, so: *mut usize, sl: *mut usize, ns_in: usize, err: *mut bool) -> bool {
-    if (*(ctx + FE_CTX_STATIC_SLOTS) != 0 or fe_src_has_word(src, "zrt_static_slot") or
-        fe_src_has_word(src, "process.proc_")) {
+    if (*(ctx + FE_CTX_STATIC_SLOTS) != 0 or *(ctx + FE_CTX_RX_DISABLE) != 0) {
         return false; // r14 = 静态槽基址、r15 = 初始 rsp（argv/envp），都不能被提升覆盖
     }
     // **可变副本**（第 189 轮）：体内声明要往符号表里加一项，所以 `ns` 必须可变。
