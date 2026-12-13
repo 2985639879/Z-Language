@@ -498,6 +498,10 @@ const Self = struct {
     /// consts). Monomorphized clones get a `z_g_` prefix and a unique suffix
     /// when sanitize() would otherwise collide with a user symbol.
     used_c_names: std.StringHashMap(void),
+    /// RAII: aggregate C name -> synthesized recursive destructor C name.
+    /// The entry is installed before emitting the body so nested aggregates can
+    /// safely refer back to an already-started destructor.
+    destroy_names: std.StringHashMap([]const u8),
     /// RFC-0005: generic aggregate/enum instances, keyed by checker-mangled name
     /// (e.g. "Box$i32"). Kept apart from user declarations so generic bases are
     /// never emitted unless instantiated.
@@ -603,6 +607,7 @@ const Self = struct {
             .inst_fns = std.StringHashMap(*FnInfo).init(alloc),
             .inst_emitted = std.StringHashMap(void).init(alloc),
             .used_c_names = std.StringHashMap(void).init(alloc),
+            .destroy_names = std.StringHashMap([]const u8).init(alloc),
             .inst_aggs = std.StringHashMap(*AggInfo).init(alloc),
             .inst_agg_order = std.ArrayList(*AggInfo).init(alloc),
             .inst_enums = std.StringHashMap(*EnumInfoC).init(alloc),
@@ -1846,21 +1851,117 @@ const Self = struct {
         };
     }
 
+    /// True when a value owns something that must be destroyed. Slices and
+    /// pointers are views/borrows, not owning containers; fixed arrays, optionals
+    /// and successful error payloads own their contained values.
+    fn needsDeinit(self: *Self, ty: Ty) bool {
+        return switch (ty) {
+            .named => if (self.aggForTy(ty)) |agg| blk: {
+                if (self.deinitMethod(ty) != null) break :blk true;
+                for (agg.fields) |fld| {
+                    if (self.needsDeinit(fld.ty)) break :blk true;
+                }
+                break :blk false;
+            } else false,
+            .array => |a| self.needsDeinit(a.elem.*),
+            .optional => |inner| self.needsDeinit(inner.*),
+            .error_union => |inner| !isVoid(inner.*) and self.needsDeinit(inner.*),
+            else => false,
+        };
+    }
+
+    /// Emit the complete recursive destructor for an aggregate. The user's
+    /// deinit runs first, then fields are destroyed in declaration order.
+    fn destroyForAggregate(self: *Self, agg: *AggInfo) ![]const u8 {
+        if (self.destroy_names.get(agg.c_name)) |name| return name;
+        const name = try self.uniqueCName(try self.fmt("z_raii_{s}", .{agg.c_name}));
+        try self.destroy_names.put(agg.c_name, name);
+        const tc = try self.cType(.{ .named = agg.name });
+        try self.protos.append(try self.fmt("static void {s}({s}* p);", .{ name, tc }));
+
+        var body = Buf.init(self.alloc);
+        const saved_indent = self.indent;
+        self.indent = 0;
+        defer self.indent = saved_indent;
+        try self.line(&body, "static void {s}({s}* p) {{", .{ name, tc });
+        self.indent += 1;
+        const ty = Ty{ .named = agg.name };
+        if (self.deinitMethod(ty)) |f| try self.line(&body, "{s}(p);", .{f.c_name});
+        for (agg.fields) |fld| {
+            try self.emitDestroyCode(&body, fld.ty, try self.fmt("p->{s}", .{try self.cIdent(fld.name)}), false);
+        }
+        self.indent -= 1;
+        try self.line(&body, "}}", .{});
+        try self.bodies.append(body.items);
+        return name;
+    }
+
+    fn emitDestroyCode(self: *Self, buf: *Buf, ty: Ty, text: []const u8, raw_array: bool) anyerror!void {
+        switch (ty) {
+            .named => {
+                const agg = self.aggForTy(ty) orelse return;
+                if (!self.needsDeinit(ty)) return;
+                const d = try self.destroyForAggregate(agg);
+                try self.line(buf, "{s}(&({s}));", .{ d, text });
+            },
+            .optional => |inner| {
+                if (!self.needsDeinit(inner.*)) return;
+                try self.line(buf, "if (({s}).has) {{", .{text});
+                self.indent += 1;
+                try self.emitDestroyCode(buf, inner.*, try self.fmt("({s}).val", .{text}), false);
+                self.indent -= 1;
+                try self.line(buf, "}}", .{});
+            },
+            .error_union => |inner| {
+                if (isVoid(inner.*) or !self.needsDeinit(inner.*)) return;
+                try self.line(buf, "if (({s}).err == 0u) {{", .{text});
+                self.indent += 1;
+                try self.emitDestroyCode(buf, inner.*, try self.fmt("({s}).val", .{text}), false);
+                self.indent -= 1;
+                try self.line(buf, "}}", .{});
+            },
+            .array => |a| {
+                if (!self.needsDeinit(a.elem.*)) return;
+                const i = try self.tmp("z_di");
+                try self.line(buf, "for (size_t {s} = {d}; {s} > 0; --{s}) {{", .{ i, a.len, i, i });
+                self.indent += 1;
+                const elem = if (raw_array)
+                    try self.fmt("({s})[{s} - 1]", .{ text, i })
+                else
+                    try self.fmt("({s}).d[{s} - 1]", .{ text, i });
+                try self.emitDestroyCode(buf, a.elem.*, elem, false);
+                self.indent -= 1;
+                try self.line(buf, "}}", .{});
+            },
+            else => {},
+        }
+    }
+
     fn consumeOwner(self: *Self, buf: *Buf, v: Val, consumed_ty: Ty) !void {
-        if (self.deinitMethod(consumed_ty) == null) return;
+        if (!self.needsDeinit(consumed_ty)) return;
         if (v.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
     }
 
     fn trackOwnedLocal(self: *Self, buf: *Buf, name: []const u8, cname: []const u8, ty: Ty) !void {
-        const f = self.deinitMethod(ty) orelse return;
+        if (!self.needsDeinit(ty)) return;
         const flag = try self.tmp("z_own");
         try self.line(buf, "bool {s} = true;", .{flag});
+        var raw_array = false;
         if (self.localPtr(name)) |loc| {
             loc.owner_flag = flag;
-            loc.deinit_fn = f;
+            loc.deinit_fn = self.deinitMethod(ty);
+            raw_array = loc.raw_array;
         }
-        const code = try self.fmt("if ({s}) {s}(&({s}));", .{ flag, f.c_name, cname });
-        try self.defer_stack.append(.{ .scope = self.scope_seq, .code = code });
+        var cleanup = Buf.init(self.alloc);
+        const saved_indent = self.indent;
+        self.indent = 0;
+        defer self.indent = saved_indent;
+        try self.line(&cleanup, "if ({s}) {{", .{flag});
+        self.indent += 1;
+        try self.emitDestroyCode(&cleanup, ty, cname, raw_array);
+        self.indent -= 1;
+        try self.line(&cleanup, "}}", .{});
+        try self.defer_stack.append(.{ .scope = self.scope_seq, .code = cleanup.items });
     }
 
     fn findEnumByVariant(self: *Self, name: []const u8) ?*EnumInfoC {
@@ -6506,7 +6607,7 @@ const Self = struct {
         const t = try self.tmp("z_uw");
         try self.line(buf, "{s} {s} = {s};", .{ optc, t, v.text });
         try self.line(buf, "if (!({s}).has) zrt_panic(zstr_make((const uint8_t*)\"null unwrap\", 11));", .{t});
-        return .{ .text = try self.fmt("({s}).val", .{t}), .ty = inner };
+        return .{ .text = try self.fmt("({s}).val", .{t}), .ty = inner, .owner_flag = v.owner_flag };
     }
 
     fn ifExpr(self: *Self, buf: *Buf, ife: *const ast.IfExpr, expect: ?Ty) !Val {
@@ -6903,7 +7004,22 @@ const Self = struct {
 
     fn emitCall(self: *Self, buf: *Buf, f: *FnInfo, maybe_recv: ?RecvArg, args: []const *ast.Expr, at: *const ast.Expr) !Val {
         var out = Buf.init(self.alloc);
-        try out.appendSlice(f.c_name);
+        var callee_name = f.c_name;
+        var explicit_deinit = false;
+        if (maybe_recv) |r| {
+            const base_ty: Ty = switch (r.recv.ty) {
+                .ptr => |p| p.child.*,
+                .raw_ptr => |p| p.child.*,
+                else => r.recv.ty,
+            };
+            if (self.deinitMethod(base_ty)) |dt| {
+                if (dt == f) {
+                    explicit_deinit = true;
+                    if (self.aggForTy(base_ty)) |agg| callee_name = try self.destroyForAggregate(agg);
+                }
+            }
+        }
+        try out.appendSlice(callee_name);
         try out.append('(');
         var first = true;
         var arg_idx: usize = 0;
@@ -6911,15 +7027,10 @@ const Self = struct {
             if (p.is_self) {
                 const recv = maybe_recv orelse
                     return self.cgErr("E0901", ast.exprSpan(at), "codegen: method '{s}' needs a receiver", .{f.decl.name});
-                if (self.deinitMethod(recv.recv.ty)) |dt| {
-                    if (dt == f) {
-                        // Compatibility with existing manual memory management:
-                        // an explicit destructor consumes the value immediately,
-                        // so the scope-exit guard must not run it a second time.
-                        if (recv.recv.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
-                    } else {
-                        try self.consumeOwner(buf, recv.recv, p.ty);
-                    }
+                if (explicit_deinit) {
+                    // The synthesized destructor includes all owned fields. The
+                    // ownership guard prevents scope exit from destroying them again.
+                    if (recv.recv.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
                 } else {
                     try self.consumeOwner(buf, recv.recv, p.ty);
                 }
@@ -7361,13 +7472,13 @@ const Self = struct {
                     // that into the generated C's warning stream.
                     try self.line(buf, "(void){s};", .{cname});
                     try self.registerLocal(x.name, cname, ty, x.is_var);
-                    try self.trackOwnedLocal(buf, x.name, cname, ty);
                     if (raw_local and ty == .array) {
                         if (self.scopes.items.len != 0) {
                             const top = &self.scopes.items[self.scopes.items.len - 1];
                             if (top.getPtr(x.name)) |loc| loc.raw_array = true;
                         }
                     }
+                    try self.trackOwnedLocal(buf, x.name, cname, ty);
                     if (initv) |v| {
                         if (v.rmin) |lo| if (v.rmax) |hi| self.setLocalRange(x.name, lo, hi);
                         if (v.field_ranges) |fm| {
@@ -7416,8 +7527,12 @@ const Self = struct {
                     try self.consumeOwner(buf, raw_val, target.ty);
                     if (x.target.* == .ident) {
                         if (self.localPtr(x.target.ident.name)) |loc| {
-                            if (loc.owner_flag != null and loc.deinit_fn != null) {
-                                try self.line(buf, "if ({s}) {s}(&({s}));", .{ loc.owner_flag.?, loc.deinit_fn.?.c_name, loc.cname });
+                            if (loc.owner_flag) |flag| {
+                                try self.line(buf, "if ({s}) {{", .{flag});
+                                self.indent += 1;
+                                try self.emitDestroyCode(buf, loc.ty, loc.cname, loc.raw_array);
+                                self.indent -= 1;
+                                try self.line(buf, "}}", .{});
                             }
                         }
                     }

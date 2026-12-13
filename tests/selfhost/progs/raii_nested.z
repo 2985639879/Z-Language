@@ -1,0 +1,48 @@
+import std.io;
+
+struct Inner {
+    id: i64
+
+    fn deinit(self: &mut Inner) -> void {
+        io.print_int(self.id);
+        io.newline();
+    }
+}
+
+struct Outer {
+    inner: Inner
+
+    fn deinit(self: &mut Outer) -> void {
+        io.print_int(99);
+        io.newline();
+    }
+}
+
+struct Passive {
+    inner: Inner
+}
+
+fn nested() -> void {
+    let o = Outer { inner: Inner { id: 42 } };
+}
+
+fn optionals() -> void {
+    let some: ?Inner = Inner { id: 10 };
+}
+
+fn explicit() -> void {
+    var o = Outer { inner: Inner { id: 20 } };
+    o.deinit();
+}
+
+fn passive() -> void {
+    let p = Passive { inner: Inner { id: 30 } };
+}
+
+fn main() -> i32 {
+    nested();
+    optionals();
+    explicit();
+    passive();
+    return 0;
+}
