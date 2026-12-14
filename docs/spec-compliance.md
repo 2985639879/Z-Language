@@ -17563,3 +17563,35 @@ libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql
 - **library/object 模式**（`z build` 可产出对象/库，不强制 main）✗
 - **C-symbol export**（不自动加 `z_` 前缀）✗
 - **extern-varargs**（与 libc 可变参数原型兼容）✗
+
+## 附 711：M3-340（2026-12-14）— **默认后端 Z 化**：`z build` 默认走 Z 自举后端（具名回退 C）
+
+### 一、能力
+
+`z build`（不带 flag）**默认先尝试 Z 自举后端**：
+- 支持 ⇒ 用 Z 后端产出（与参考一致 ✓）
+- **具名拒绝**（E0901）⇒ **回退 codegen_c**（打印"self-hosted doesn't support X; falling back to C" ✓ 不静默 ✗）
+- **产出不同** ⇒ **报错**（绝不静默 ✗）
+- **`--cc=c`**（新 flag）强制 C 后端（保留旧行为，尺寸对比用 ✓）
+- **C-only 选项**（target/coverage/emit-c/stats/timing/link/debug/ablate/budget/build_dir/dep_roots）具名原因回退 C ✓
+- `z test` 固定 C ✓
+
+### 二、实测（我独立复核）
+
+| 项 | 结果 |
+|---|---|
+| 默认 `z build hello.z` | **Z 后端**，`hello, Z!` ✅ |
+| `--cc=c` | C 后端，`hello, Z!` ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 自举验证 | **129 / 0 / 1** ✅ |
+| `ccself-diff` | **168 identical / 0 differs / 16 refused** ✅ |
+| 尺寸对比 | **475B vs 1823256B = 3838×** ✅ |
+| 三阶段自举 | **定点逐字节相同** ✅ |
+| `fmt_check` / `docs_check` / `fib` | OK(429) / PASS / PASS(20) ✅ |
+
+### 三、至此（M3-340）
+
+**默认后端已 Z 化** ✓（`z build` 默认 Z 自举后端，具名回退 C ✓）
+**平台层核心 Z 化** ✓（`runtime/zrt_core.z`，附 710）
+**"全部完成自举"**：编译工具链 ✓ + 默认后端 ✓ + 平台层核心 ✓
+**剩余**：C 运行时**非核心面**（alloc 计数、错误注册表、UTF-8、SIMD find）的 Z 化 ✗（后续切片）

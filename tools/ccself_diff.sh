@@ -101,7 +101,7 @@ if [ -n "$BACKEND" ]; then
     esac
 fi
 if [ -z "$BACKEND" ]; then
-    if ! timeout "${Z_SELF_BUILD_TIMEOUT:-120}" "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/backend.log" 2>&1 ||
+    if ! timeout "${Z_SELF_BUILD_TIMEOUT:-120}" "$Z" build --cc=c selfhost/calc.z -o "$TMP/zself" >"$TMP/backend.log" 2>&1 ||
         [ ! -x "$TMP/zself" ]; then
         echo "ccself-diff: cannot measure: backend bootstrap failed — could not build selfhost/calc.z from this tree" >&2
         sed -n '1,12p' "$TMP/backend.log" >&2
@@ -122,7 +122,7 @@ run_one() { # $1 = index, $2 = program path
     mkdir -p "$d"
     local rfile="$TMP/res/$i.res"
     # 1) 参考实现
-    if ! ( cd "$d" && timeout "$CASE_TIMEOUT" "$Z" build "$prog" -o "$d/ref.bin" >"$d/ref.log" 2>&1 ); then
+    if ! ( cd "$d" && timeout "$CASE_TIMEOUT" "$Z" build --cc=c "$prog" -o "$d/ref.bin" >"$d/ref.log" 2>&1 ); then
         printf '%s\t%s\t%s\n' "$i" "skipped" "rejected-by-reference" >"$rfile"
         return 0
     fi

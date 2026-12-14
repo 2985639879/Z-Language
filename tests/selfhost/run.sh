@@ -44,7 +44,7 @@ ok() { pass=$((pass+1)); echo "ok   $1"; }
 bad() { fail=$((fail+1)); echo "FAIL $1"; shift; [ $# -ge 1 ] && printf '%s\n' "$*" | sed 's/^/     /' | tail -12; }
 
 # 1) 构建 Z 版词法器 CLI（用 Z 编译器编译 Z 代码）
-if "$Z" build selfhost/lex.z -o "$TMP/zlex" >"$TMP/build.log" 2>&1; then
+if "$Z" build --cc=c selfhost/lex.z -o "$TMP/zlex" >"$TMP/build.log" 2>&1; then
     ok "build selfhost/lex.z (Z-written lexer)"
 else
     bad "build selfhost/lex.z" "$(cat "$TMP/build.log")"
@@ -163,7 +163,7 @@ else
 fi
 
 # 7) 阶段 B2：**Z 版声明级 parser** 与 `z ast` 逐文件一致
-if "$Z" build selfhost/ast.z -o "$TMP/zast" >"$TMP/astbuild.log" 2>&1; then
+if "$Z" build --cc=c selfhost/ast.z -o "$TMP/zast" >"$TMP/astbuild.log" 2>&1; then
     ok "build selfhost/ast.z (Z-written declaration parser)"
     PFILES=$(ls examples/*.z tests/cases/*.z std/*.z std/algorithms/*.z 2>/dev/null)
     PTOT=$(printf '%s\n' $PFILES | wc -l)
@@ -197,7 +197,7 @@ fi
 # 9) 阶段 B3：Z 版语句/表达式 parser 的逐文件对齐（已知 5 个文件受参考实现的
 #    「跨行括号内 as 归属」影响，列为已知差异，其余必须逐字节一致）
 KNOWN_DIFF="comptime_params.z tls13_key_schedule.z tls13_keyschedule.z tls_aead_chacha20.z x25519_dh.z"
-if "$Z" build selfhost/ast.z -o "$TMP/zast2" >"$TMP/b3build.log" 2>&1; then
+if "$Z" build --cc=c selfhost/ast.z -o "$TMP/zast2" >"$TMP/b3build.log" 2>&1; then
     ok "build selfhost/ast.z --stmts (Z-written body parser)"
     B3FILES=$(ls examples/*.z tests/cases/*.z 2>/dev/null)
     B3TOT=$(printf '%s\n' $B3FILES | wc -l)
@@ -223,7 +223,7 @@ else
 fi
 
 # 10) 诊断正文与参考 `z check` 逐字节一致（full parity）。
-if "$Z" build selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
+if "$Z" build --cc=c selfhost/diag.z -o "$TMP/zdiag" >"$TMP/diagbuild.log" 2>&1; then
     ok "build selfhost/diag.z (Z-written diagnostic scanner)"
     COVERAGE_FLOOR=83
     dfail=""
@@ -261,7 +261,7 @@ fi
 
 # 11) 阶段 D1 第一块：Z 写的 **ELF64 写出器**（不经过 `zig cc`）
 #     产出静态可执行文件并**真的运行**它，stdout 必须逐字节等于预期。
-if "$Z" build selfhost/elf.z -o "$TMP/zelf" >"$TMP/elfbuild.log" 2>&1; then
+if "$Z" build --cc=c selfhost/elf.z -o "$TMP/zelf" >"$TMP/elfbuild.log" 2>&1; then
     ok "build selfhost/elf.z (Z-written ELF64 writer)"
     if "$TMP/zelf" "$TMP/z-elf-hello" >"$TMP/elfout.txt" 2>&1; then
         if [ -f "$TMP/z-elf-hello" ]; then
@@ -298,7 +298,7 @@ fi
 
 # 12) 阶段 D1-3：Z 写的**常量表达式编译器**（源码 → 表达式树 → x86-64 机器码 → ELF）
 #     程序退出码必须等于表达式结果 & 0xff。
-if "$Z" build selfhost/calc.z -o "$TMP/zcalc" >"$TMP/calcbuild.log" 2>&1; then
+if "$Z" build --cc=c selfhost/calc.z -o "$TMP/zcalc" >"$TMP/calcbuild.log" 2>&1; then
     ok "build selfhost/calc.z (Z-written expression compiler)"
     cfail=""
     ccount=0
@@ -466,7 +466,7 @@ if [ -x "$TMP/zcalc" ]; then
         case "$name" in ''|'#'*) continue ;; esac
         acount=$((acount+1))
         ref_rc="?"
-        if "$Z" build "tests/selfhost/progs/$name.z" -o "$TMP/ref-$name" >/dev/null 2>&1; then
+        if "$Z" build --cc=c "tests/selfhost/progs/$name.z" -o "$TMP/ref-$name" >/dev/null 2>&1; then
             "$TMP/ref-$name" >/dev/null 2>&1
             ref_rc=$?
         fi
@@ -622,7 +622,7 @@ if [ -x "$TMP/zcalc" ]; then
             sfail="$sfail {$sname: no-zprog}"
             continue
         fi
-        if ! "$Z" build "tests/selfhost/progs/$sname.z" -o "$TMP/sref-$sname" >/dev/null 2>&1; then
+        if ! "$Z" build --cc=c "tests/selfhost/progs/$sname.z" -o "$TMP/sref-$sname" >/dev/null 2>&1; then
             sfail="$sfail {$sname: ref-build}"
             continue
         fi
@@ -704,7 +704,7 @@ fn main() -> i32 {
 ZEOF
     ( cd "$IAZ/app" && "$Z" pkg update >/dev/null 2>&1 )
     ia_r="?"
-    if ( cd "$IAZ/app" && "$Z" build src/main.z -o "$IAZ/r.bin" >/dev/null 2>&1 ); then
+    if ( cd "$IAZ/app" && "$Z" build --cc=c src/main.z -o "$IAZ/r.bin" >/dev/null 2>&1 ); then
         "$IAZ/r.bin" >/dev/null 2>&1
         ia_r=$?
     fi
@@ -743,7 +743,7 @@ fi
 # 17) 阶段 D1-13：**同一算法两个编译器，stdout 逐字节相同**（目前最强的交叉验证形式）
 if [ -x "$TMP/zcalc" ]; then
     FB_Z='fn main() -> i32 { let i = 1; while (i <= 15) { if (i % 15 == 0) { write_str("FizzBuzz\n"); } else { if (i % 3 == 0) { write_str("Fizz\n"); } else { if (i % 5 == 0) { write_str("Buzz\n"); } else { write_str("n\n"); } } } i = i + 1; } return 0; }'
-    if "$Z" build tests/selfhost/progs/fizzbuzz_out.z -o "$TMP/ref-fb" >/dev/null 2>&1 &&
+    if "$Z" build --cc=c tests/selfhost/progs/fizzbuzz_out.z -o "$TMP/ref-fb" >/dev/null 2>&1 &&
        "$TMP/zcalc" "$TMP/z-fb" "$FB_Z" >/dev/null 2>&1; then
         chmod +x "$TMP/z-fb" 2>/dev/null || true
         "$TMP/ref-fb" >"$TMP/fb_ref.txt" 2>/dev/null
@@ -761,7 +761,7 @@ fi
 # 18) 结构体 + 函数组合程序：**参考实现与 Z 后端 stdout 与退出码都相同**
 if [ -x "$TMP/zcalc" ]; then
     VEC_Z='struct Vec { x: i32  y: i32 } fn mk(x: i32, y: i32) -> Vec { let v = Vec { x: x, y: y }; return v; } fn dot(a: Vec, b: Vec) -> i32 { return a.x * b.x + a.y * b.y; } fn main() -> i32 { let a = mk(3, 4); let b = mk(5, 6); let d = dot(a, b); if (d == 39) { write_str("ok\n"); } else { write_str("bad\n"); } return d; }'
-    if "$Z" build tests/selfhost/progs/struct_vec.z -o "$TMP/ref-vec" >/dev/null 2>&1 &&
+    if "$Z" build --cc=c tests/selfhost/progs/struct_vec.z -o "$TMP/ref-vec" >/dev/null 2>&1 &&
        "$TMP/zcalc" "$TMP/z-vec" "$VEC_Z" >/dev/null 2>&1; then
         chmod +x "$TMP/z-vec" 2>/dev/null || true
         "#$TMP/ref-vec" >/dev/null 2>&1
@@ -780,7 +780,7 @@ fi
 # 19) 数字输出：Z 后端 `write_int` 与参考实现 `io.print_int` 的 stdout 逐字节相同
 if [ -x "$TMP/zcalc" ]; then
     NUM_Z='fn main() -> i32 { let i = 1; while (i <= 5) { write_int(i); write_str(" "); i = i + 1; } write_str("\n"); return 0; }'
-    if "$Z" build tests/selfhost/progs/numeric_out.z -o "$TMP/ref-num" >/dev/null 2>&1 &&
+    if "$Z" build --cc=c tests/selfhost/progs/numeric_out.z -o "$TMP/ref-num" >/dev/null 2>&1 &&
        "$TMP/zcalc" "$TMP/z-num" "$NUM_Z" >/dev/null 2>&1; then
         chmod +x "$TMP/z-num" 2>/dev/null || true
         "$TMP/ref-num" >"$TMP/num_ref.txt" 2>/dev/null
@@ -798,7 +798,7 @@ fi
 # 20) 集成程序：结构体 + 函数 + 循环 + 数字输出，两个编译器 stdout 与退出码都相同
 if [ -x "$TMP/zcalc" ]; then
     IV_Z='struct Vec { x: i32  y: i32 } fn mk(x: i32, y: i32) -> Vec { let v = Vec { x: x, y: y }; return v; } fn dot(a: Vec, b: Vec) -> i32 { return a.x * b.x + a.y * b.y; } fn main() -> i32 { let a = mk(1, 2); let b = mk(3, 4); let total = 0; let i = 0; while (i < 3) { total = total + dot(a, b); write_int(total); write_str("\n"); i = i + 1; } return total; }'
-    if "$Z" build tests/selfhost/progs/integration_vec.z -o "$TMP/ref-iv" >/dev/null 2>&1 &&
+    if "$Z" build --cc=c tests/selfhost/progs/integration_vec.z -o "$TMP/ref-iv" >/dev/null 2>&1 &&
        "$TMP/zcalc" "$TMP/z-iv" "$IV_Z" >/dev/null 2>&1; then
         chmod +x "$TMP/z-iv" 2>/dev/null || true
         iv_ref_out=$("$TMP/ref-iv" 2>/dev/null); iv_ref_rc=$?
@@ -1439,7 +1439,7 @@ fi
 #           ③ 越界形态**显式失败且不出二进制**：结构体返回 / 切片形参 / 非 `pub` / 缺模块文件；
 #           ④ 后端用**本树现场构建**的 $TMP/zself（不是 zig-out/bin/zself），
 #              所以门禁跑的是当前工作区的 selfexpr.z/calc.z。
-if "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/zself.log" 2>&1; then
+if "$Z" build --cc=c selfhost/calc.z -o "$TMP/zself" >"$TMP/zself.log" 2>&1; then
     IP="$TMP/importproj"
     ip_mkproj() {
         ip_d="$1"
@@ -1467,7 +1467,7 @@ ZEOF
     }
     # 参考实现：`z build`（前端 loader + zig cc）
     ip_ref() {
-        ( cd "$1/app" && "$Z" build src/main.z -o "$1/r.bin" >/dev/null 2>&1 ) || return 1
+        ( cd "$1/app" && "$Z" build --cc=c src/main.z -o "$1/r.bin" >/dev/null 2>&1 ) || return 1
         "$1/r.bin" >/dev/null 2>&1
         echo $?
     }
@@ -1699,7 +1699,7 @@ fi
 #     z.pkg 所在目录（与参考实现 compiler/src/pipeline.zig:634 的 findStdRoot 同一套：
 #     $Z_STD_DIR → <root>/std → ./std；本后端不读环境变量，只走 <root>/std）。
 #     所以本块在临时目录里造一个"项目"：z.pkg + std/sort.z（**复制**仓库里那一份）。
-if [ -x "$TMP/zself" ] || "$Z" build selfhost/calc.z -o "$TMP/zself" >"$TMP/zself_41b.log" 2>&1; then
+if [ -x "$TMP/zself" ] || "$Z" build --cc=c selfhost/calc.z -o "$TMP/zself" >"$TMP/zself_41b.log" 2>&1; then
     SD="$TMP/stdproj"
     rm -rf "$SD"
     mkdir -p "$SD/std"
@@ -1716,7 +1716,7 @@ license = "MIT"
 ZEOF
     sd_case() { # $1 = 名字 $2 = 源文件名（在 $SD 下） $3 = 必须出现的 stdout 片段
         sd_n="$1"; sd_f="$2"; sd_pin="$3"
-        if ! ( cd "$SD" && "$Z" build "$sd_f" -o "$SD/$sd_n.ref" ) >"$SD/$sd_n.reflog" 2>&1; then
+        if ! ( cd "$SD" && "$Z" build --cc=c "$sd_f" -o "$SD/$sd_n.ref" ) >"$SD/$sd_n.reflog" 2>&1; then
             sd_fail=1; sd_msg="$sd_msg; $sd_n(reference-build:$(tail -1 "$SD/$sd_n.reflog"))"; return
         fi
         if ! ( cd "$SD" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -1912,7 +1912,7 @@ fn main() -> !void {
 ZEOF
     # 契约变更（M3-288 第 23 轮）：`FE_MAX_ARGS` 8 → **32**（自举最坏函数 23 个形参），
     # 所以"9 个实参"不再是超预算 —— 改成正向：必须与参考逐字节一致。
-    if ./zig-out/bin/z build "$SD/rargs9.z" -o "$SD/rargs9.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$SD/rargs9.z" -o "$SD/rargs9.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SD/rargs9.z" -o "$SD/rargs9.bin" >"$SD/rargs9.log" 2>&1; then
         chmod +x "$SD/rargs9.ref" "$SD/rargs9.bin" 2>/dev/null
         "$SD/rargs9.ref" >"$SD/rargs9.rout" 2>&1
@@ -2044,7 +2044,7 @@ else
         cc_backend=""
         if [ -x "$TMP/zself" ]; then
             cc_backend="$TMP/zself"
-        elif "$Z" build selfhost/calc.z -o "$TMP/zself_cov" >"$TMP/ccself_backend.log" 2>&1 &&
+        elif "$Z" build --cc=c selfhost/calc.z -o "$TMP/zself_cov" >"$TMP/ccself_backend.log" 2>&1 &&
              [ -x "$TMP/zself_cov" ]; then
             cc_backend="$TMP/zself_cov"
         fi
@@ -2107,7 +2107,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
     n64_case() {
         n64_name="$1"; n64_src="$2"; n64_pin="$3"
-        if ! "$Z" build "$n64_src" -o "$N64/$n64_name.ref" >"$N64/$n64_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$n64_src" -o "$N64/$n64_name.ref" >"$N64/$n64_name.reflog" 2>&1; then
             n64_ok=0; n64_msg="$n64_msg $n64_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$N64/$n64_name.zbin" "@$n64_src" >"$N64/$n64_name.clog" 2>&1; then
@@ -2333,7 +2333,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
     ctg_case() {
         ctg_name="$1"; ctg_src="$2"; ctg_pin="$3"
-        if ! "$Z" build "$ctg_src" -o "$CTG/$ctg_name.ref" >"$CTG/$ctg_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$ctg_src" -o "$CTG/$ctg_name.ref" >"$CTG/$ctg_name.reflog" 2>&1; then
             ctg_ok=0; ctg_msg="$ctg_msg $ctg_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$CTG/$ctg_name.zbin" "@$ctg_src" >"$CTG/$ctg_name.clog" 2>&1; then
@@ -2726,7 +2726,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 片段（钉住的期望值）
     cms_case() {
         cms_name="$1"; cms_src="$2"; cms_pin="$3"; cms_rc="$4"
-        if ! "$Z" build "$cms_src" -o "$CMS/$cms_name.ref" >"$CMS/$cms_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$cms_src" -o "$CMS/$cms_name.ref" >"$CMS/$cms_name.reflog" 2>&1; then
             cms_ok=0; cms_msg="$cms_msg $cms_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$CMS/$cms_name.zbin" "@$cms_src" >"$CMS/$cms_name.clog" 2>&1; then
@@ -2869,7 +2869,7 @@ ZEOF
         cms_ok=0; cms_msg="$cms_msg unterminated(binary-emitted)"
     elif ! grep -q "E0901" "$CMS/unterminated.clog"; then
         cms_ok=0; cms_msg="$cms_msg unterminated(no-explicit-diagnostic)"
-    elif "$Z" build "$CMS/unterminated.z" -o "$CMS/unterminated.ref" >"$CMS/unterminated.reflog" 2>&1; then
+    elif "$Z" build --cc=c "$CMS/unterminated.z" -o "$CMS/unterminated.ref" >"$CMS/unterminated.reflog" 2>&1; then
         cms_ok=0; cms_msg="$cms_msg unterminated(reference-accepts-it)"
     fi
     if [ "$cms_ok" = "1" ]; then
@@ -2906,7 +2906,7 @@ if [ -x "$TMP/zcalc" ]; then
     txg_msg=""
     txg_case() {
         txg_name="$1"; txg_src="$2"; txg_pin="$3"
-        if ! "$Z" build "$txg_src" -o "$TXG/$txg_name.ref" >"$TXG/$txg_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$txg_src" -o "$TXG/$txg_name.ref" >"$TXG/$txg_name.reflog" 2>&1; then
             txg_ok=0; txg_msg="$txg_msg $txg_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$TXG/$txg_name.zbin" "@$txg_src" >"$TXG/$txg_name.clog" 2>&1; then
@@ -3123,7 +3123,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件；参考实现与后端各建一次，比 stdout 字节 + 退出码
     opg_case() {
         opg_name="$1"; opg_src="$2"
-        if ! "$Z" build "$opg_src" -o "$OPG/$opg_name.ref" >"$OPG/$opg_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$opg_src" -o "$OPG/$opg_name.ref" >"$OPG/$opg_name.reflog" 2>&1; then
             opg_ok=0; opg_msg="$opg_msg $opg_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$OPG/$opg_name.zbin" "@$opg_src" >"$OPG/$opg_name.clog" 2>&1; then
@@ -3354,7 +3354,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件：参考实现与后端各建一次，比 stdout 字节 + 退出码
     vg_case() {
         vg_name="$1"; vg_src="$2"
-        if ! "$Z" build "$vg_src" -o "$VG/$vg_name.ref" >"$VG/$vg_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$vg_src" -o "$VG/$vg_name.ref" >"$VG/$vg_name.reflog" 2>&1; then
             vg_ok=0; vg_msg="$vg_msg $vg_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$VG/$vg_name.zbin" "@$vg_src" >"$VG/$vg_name.clog" 2>&1; then
@@ -3668,7 +3668,7 @@ if [ -x "$TMP/zcalc" ]; then
     u64p_msg=""
     u64p_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         u64p_name="$1"; u64p_src="$2"; u64p_pin="$3"
-        if ! "$Z" build "$u64p_src" -o "$U64P/$u64p_name.ref" >"$U64P/$u64p_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$u64p_src" -o "$U64P/$u64p_name.ref" >"$U64P/$u64p_name.reflog" 2>&1; then
             u64p_ok=0; u64p_msg="$u64p_msg $u64p_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$U64P/$u64p_name.zbin" "@$u64p_src" >"$U64P/$u64p_name.clog" 2>&1; then
@@ -3874,7 +3874,7 @@ if [ -x "$TMP/zcalc" ]; then
     opt_msg=""
     opt_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         opt_name="$1"; opt_src="$2"; opt_pin="$3"
-        if ! "$Z" build "$opt_src" -o "$OPT/$opt_name.ref" >"$OPT/$opt_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$opt_src" -o "$OPT/$opt_name.ref" >"$OPT/$opt_name.reflog" 2>&1; then
             opt_ok=0; opt_msg="$opt_msg $opt_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$OPT/$opt_name.zbin" "@$opt_src" >"$OPT/$opt_name.clog" 2>&1; then
@@ -4132,7 +4132,7 @@ if [ -x "$TMP/zcalc" ]; then
     esc_msg=""
     esc_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         esc_name="$1"; esc_src="$2"; esc_pin="$3"
-        if ! "$Z" build "$esc_src" -o "$ESC/$esc_name.ref" >"$ESC/$esc_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$esc_src" -o "$ESC/$esc_name.ref" >"$ESC/$esc_name.reflog" 2>&1; then
             esc_ok=0; esc_msg="$esc_msg $esc_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$ESC/$esc_name.zbin" "@$esc_src" >"$ESC/$esc_name.clog" 2>&1; then
@@ -4308,7 +4308,7 @@ if [ -x "$TMP/zcalc" ]; then
     mut_msg=""
     mut_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         mut_name="$1"; mut_src="$2"; mut_pin="$3"
-        if ! "$Z" build "$mut_src" -o "$MUT/$mut_name.ref" >"$MUT/$mut_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$mut_src" -o "$MUT/$mut_name.ref" >"$MUT/$mut_name.reflog" 2>&1; then
             mut_ok=0; mut_msg="$mut_msg $mut_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$MUT/$mut_name.zbin" "@$mut_src" >"$MUT/$mut_name.clog" 2>&1; then
@@ -4460,7 +4460,7 @@ if [ -x "$TMP/zcalc" ]; then
     rad_msg=""
     rad_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         rad_name="$1"; rad_src="$2"; rad_pin="$3"
-        if ! "$Z" build "$rad_src" -o "$RAD/$rad_name.ref" >"$RAD/$rad_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$rad_src" -o "$RAD/$rad_name.ref" >"$RAD/$rad_name.reflog" 2>&1; then
             rad_ok=0; rad_msg="$rad_msg $rad_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$RAD/$rad_name.zbin" "@$rad_src" >"$RAD/$rad_name.clog" 2>&1; then
@@ -4605,7 +4605,7 @@ if [ -x "$TMP/zcalc" ]; then
       echo '}'
     } > "$BUD/fns.zsrc"
     # 契约变更（M3-288）：`FE_MAX_FNS` 16 → **1024**（自举实测 335 个函数），17 个函数必须能编译。
-    if ./zig-out/bin/z build "$BUD/fns.zsrc" -o "$BUD/fns.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$BUD/fns.zsrc" -o "$BUD/fns.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/fns.zsrc" -o "$BUD/fns.self" >"$BUD/fns.clog" 2>&1; then
         chmod +x "$BUD/fns.ref" "$BUD/fns.self" 2>/dev/null
         "$BUD/fns.ref" >"$BUD/fns.rout" 2>&1
@@ -4633,7 +4633,7 @@ if [ -x "$TMP/zcalc" ]; then
     } > "$BUD/slots.zsrc"
     # 契约变更（M3-288 第 31 轮）：`FE_MAX_SLOTS` 240 → **2048**（自举的零数组助手要 256 格），
     # 所以"130+130 个元素"不再超预算 → 改成正向：必须与参考逐字节一致。
-    if ./zig-out/bin/z build "$BUD/slots.zsrc" -o "$BUD/slots.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$BUD/slots.zsrc" -o "$BUD/slots.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/slots.zsrc" -o "$BUD/slots.self" >"$BUD/slots.clog" 2>&1; then
         chmod +x "$BUD/slots.ref" "$BUD/slots.self" 2>/dev/null
         "$BUD/slots.ref" >"$BUD/slots.rout" 2>&1
@@ -4656,7 +4656,7 @@ if [ -x "$TMP/zcalc" ]; then
     } > "$BUD/patches.zsrc"
     # 契约变更（M3-288）：`FE_MAX_PATCHES` 从 64 提到 **16384**（自举需要上千个回填点），
     # 所以 80 个字符串字面量**不再是**超预算 —— 改成正向：必须与参考逐字节一致。
-    if ./zig-out/bin/z build "$BUD/patches.zsrc" -o "$BUD/patches.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$BUD/patches.zsrc" -o "$BUD/patches.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BUD/patches.zsrc" -o "$BUD/patches.self" >"$BUD/patches.log" 2>&1; then
         chmod +x "$BUD/patches.ref" "$BUD/patches.self" 2>/dev/null
         "$BUD/patches.ref" >"$BUD/patches.rout" 2>&1
@@ -4696,7 +4696,7 @@ if [ -x "$TMP/zcalc" ]; then
     ep_msg=""
     ep_case() { # $1 = 名字 $2 = 源码 $3 = 必须出现的 stdout 片段
         ep_name="$1"; ep_src="$2"; ep_pin="$3"
-        if ! "$Z" build "$ep_src" -o "$EP/$ep_name.ref" >"$EP/$ep_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$ep_src" -o "$EP/$ep_name.ref" >"$EP/$ep_name.reflog" 2>&1; then
             ep_ok=0; ep_msg="$ep_msg $ep_name(reference-build:$(tail -1 "$EP/$ep_name.reflog"))"; return
         fi
         if ! "$TMP/zcalc" "$EP/$ep_name.zbin" "@$ep_src" >"$EP/$ep_name.clog" 2>&1; then
@@ -4951,7 +4951,7 @@ ZEOF
     rm -f "$EP/ptrread.zbin"
     if "$TMP/zcalc" "$EP/ptrread.zbin" "@$EP/ptrread.z" >"$EP/ptrread.clog" 2>&1; then
         chmod +x "$EP/ptrread.zbin" 2>/dev/null
-        ./zig-out/bin/z build "$EP/ptrread.z" -o "$EP/ptrread.ref" >/dev/null 2>&1
+        ./zig-out/bin/z build --cc=c "$EP/ptrread.z" -o "$EP/ptrread.ref" >/dev/null 2>&1
         chmod +x "$EP/ptrread.ref" 2>/dev/null
         "$EP/ptrread.ref" >"$EP/ptrread.rout" 2>&1
         "$EP/ptrread.zbin" >"$EP/ptrread.sout" 2>&1
@@ -5111,7 +5111,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码文件 $3 = 必须出现的 stdout 整段（钉住，\n 分隔）
     srs_case() {
         srs_name="$1"; srs_src="$2"; srs_pin="$3"
-        if ! "$Z" build "$srs_src" -o "$SRS/$srs_name.ref" >"$SRS/$srs_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$srs_src" -o "$SRS/$srs_name.ref" >"$SRS/$srs_name.reflog" 2>&1; then
             srs_ok=0; srs_msg="$srs_msg $srs_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$SRS/$srs_name.zbin" "@$srs_src" >"$SRS/$srs_name.clog" 2>&1; then
@@ -5321,7 +5321,7 @@ fn main() -> i32 {
 ZEOF
     # 契约变更（M3-288 第 49 轮）：`str` 返回的调用**可以**作实参了 —— 实参循环新增
     # 分支，经 `fe_str_expr` 物化到两格再把 ptr/len 装进两个连续实参槽。改成正向比对。
-    if ./zig-out/bin/z build "$SRS/asarg.z" -o "$SRS/asarg.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$SRS/asarg.z" -o "$SRS/asarg.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SRS/asarg.z" -o "$SRS/asarg.self" >"$SRS/asarg.log" 2>&1; then
         chmod +x "$SRS/asarg.ref" "$SRS/asarg.self" 2>/dev/null
         "$SRS/asarg.ref" >"$SRS/asarg.ro" 2>&1; a_rr=$?
@@ -5370,7 +5370,7 @@ if [ -x "$TMP/zcalc" ]; then
     fls_msg=""
     # ① 去掉 f64 两行后：参考实现与后端一致（且钉住输出）
     grep -v 'clamp_f64\|abs_f64' tests/cases/core_math.z > "$FLS/core_math_nof.z"
-    if ! "$Z" build "$FLS/core_math_nof.z" -o "$FLS/nof.ref" >"$FLS/nof.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$FLS/core_math_nof.z" -o "$FLS/nof.ref" >"$FLS/nof.reflog" 2>&1; then
         fls_ok=0; fls_msg="$fls_msg nof64(reference-build)"
     elif ! "$TMP/zcalc" "$FLS/nof.zbin" "@$FLS/core_math_nof.z" >"$FLS/nof.clog" 2>&1; then
         fls_ok=0; fls_msg="$fls_msg nof64(Z-build:$(tail -1 "$FLS/nof.clog"))"
@@ -5388,7 +5388,7 @@ if [ -x "$TMP/zcalc" ]; then
     # ② `core.clamp_f64` / `abs_f64` 自第 262 轮起**已实现** ⇒ 判据从"必须具名拒绝"
     #    改成"必须编译成功且与参考**逐字节一致**"（更强：钉住数值）。
     rm -f "$FLS/core_math.zbin"
-    if ! "$Z" build tests/cases/core_math.z -o "$FLS/core_math.ref" >"$FLS/core_math.reflog" 2>&1; then
+    if ! "$Z" build --cc=c tests/cases/core_math.z -o "$FLS/core_math.ref" >"$FLS/core_math.reflog" 2>&1; then
         fls_ok=0; fls_msg="$fls_msg core_math(ref-build)"
     elif ! "$TMP/zcalc" "$FLS/core_math.zbin" "@tests/cases/core_math.z" >"$FLS/core_math.clog" 2>&1; then
         fls_ok=0; fls_msg="$fls_msg core_math(Z-build:$(tail -1 "$FLS/core_math.clog"))"
@@ -5622,7 +5622,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源码 $3 = 必须出现的 stdout 整段（钉住，\n 分隔）
     mrs_case() {
         mrs_name="$1"; mrs_src="$2"; mrs_pin="$3"
-        if ! "$Z" build "$mrs_src" -o "$MRS/$mrs_name.ref" >"$MRS/$mrs_name.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$mrs_src" -o "$MRS/$mrs_name.ref" >"$MRS/$mrs_name.reflog" 2>&1; then
             mrs_ok=0; mrs_msg="$mrs_msg $mrs_name(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$MRS/$mrs_name.zbin" "@$mrs_src" >"$MRS/$mrs_name.clog" 2>&1; then
@@ -6128,7 +6128,7 @@ if [ -x "$TMP/zcalc" ]; then
     # $1 = 用例名 $2 = 源文件：参考实现（z build）与后端（$TMP/zcalc）各建一次，比 stdout 字节 + 退出码
     hp_case() {
         hp_n="$1"; hp_s="$2"
-        if ! "$Z" build "$hp_s" -o "$HP/$hp_n.ref" >"$HP/$hp_n.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$hp_s" -o "$HP/$hp_n.ref" >"$HP/$hp_n.reflog" 2>&1; then
             hp_ok=0; hp_msg="$hp_msg $hp_n(reference-build)"; return
         fi
         if ! "$TMP/zcalc" "$HP/$hp_n.zbin" "@$hp_s" >"$HP/$hp_n.clog" 2>&1; then
@@ -6162,7 +6162,7 @@ if [ -x "$TMP/zcalc" ]; then
     }
     # (a) tests/cases/arena.z 走用户路径 `z build --cc=self`
     rm -f "$HP/arena.zbin"
-    if "$Z" build tests/cases/arena.z -o "$HP/arena.ref" >"$HP/arena.reflog" 2>&1 &&
+    if "$Z" build --cc=c tests/cases/arena.z -o "$HP/arena.ref" >"$HP/arena.reflog" 2>&1 &&
         env Z_SELF_BACKEND="$TMP/zcalc" "$Z" build --cc=self tests/cases/arena.z -o "$HP/arena.zbin" >"$HP/arena.clog" 2>&1; then
         chmod +x "$HP/arena.zbin" 2>/dev/null || true
         "$HP/arena.ref" >"$HP/arena.ref.out" 2>/dev/null
@@ -6381,7 +6381,7 @@ fn main() -> i32 {
 ZEOF
     # `*p = v`（无下标）与 `let q = p; *q = v;` 现在**支持**了（字节写，M3-288）→ 改成正向比对
     for pn in rf_deref rf_copy; do
-        if ./zig-out/bin/z build "$HP/$pn.zsrc" -o "$HP/$pn.zref" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$HP/$pn.zsrc" -o "$HP/$pn.zref" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/$pn.zsrc" -o "$HP/$pn.zself" >"$HP/$pn.zlog" 2>&1; then
             chmod +x "$HP/$pn.zref" "$HP/$pn.zself" 2>/dev/null
             "$HP/$pn.zref" >"$HP/$pn.zrout" 2>&1; hp_r1=$?
@@ -6394,7 +6394,7 @@ ZEOF
         fi
     done
     # `p[0]` 现在是**支持**的（字节加载，M3-288）→ 改成正向：与参考逐字节一致
-    if ./zig-out/bin/z build "$HP/rf_index.zsrc" -o "$HP/rfi.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$HP/rf_index.zsrc" -o "$HP/rfi.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/rf_index.zsrc" -o "$HP/rfi.self" >"$HP/rfi.log" 2>&1; then
         chmod +x "$HP/rfi.ref" "$HP/rfi.self" 2>/dev/null
         "$HP/rfi.ref" >"$HP/rfi.rout" 2>&1; rir=$?
@@ -6485,7 +6485,7 @@ fn main() -> !void {
 U64EOF
 if [ -x "$TMP/zself" ]; then
     rm -f "$TMP/u64_ref.bin" "$TMP/u64_self.bin"
-    if ./zig-out/bin/z build "$U64SRC" -o "$TMP/u64_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$U64SRC" -o "$TMP/u64_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$U64SRC" -o "$TMP/u64_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/u64_ref.bin" "$TMP/u64_self.bin" 2>/dev/null
         "$TMP/u64_ref.bin" > "$TMP/u64_ref.txt" 2>&1; REF_RC=$?
@@ -6590,7 +6590,7 @@ if [ -x "$TMP/zself" ]; then
         tag=${pair%%:*}
         srcf=${pair#*:}
         rm -f "$TMP/sio_ref.bin" "$TMP/sio_self.bin"
-        if ./zig-out/bin/z build "$srcf" -o "$TMP/sio_ref.bin" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$srcf" -o "$TMP/sio_ref.bin" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/sio_self.bin" >/dev/null 2>&1; then
             chmod +x "$TMP/sio_ref.bin" "$TMP/sio_self.bin" 2>/dev/null
             ("$TMP/sio_ref.bin" >"$TMP/sio_ref.out" 2>"$TMP/sio_ref.err"); SIO_REF=$?
@@ -6650,7 +6650,7 @@ fn main() -> !void {
 }
 DZEOF
     rm -f "$TMP/trap_div_ref.bin" "$TMP/trap_div_self.bin"
-    if ./zig-out/bin/z build "$DZSRC" -o "$TMP/trap_div_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$DZSRC" -o "$TMP/trap_div_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DZSRC" -o "$TMP/trap_div_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/trap_div_ref.bin" "$TMP/trap_div_self.bin" 2>/dev/null
         ("$TMP/trap_div_ref.bin" >"$TMP/dz_ref.out" 2>"$TMP/dz_ref.err"); DZ_REF=$?
@@ -6679,7 +6679,7 @@ fn main() -> !void {
 }
 DZ2EOF
         rm -f "$TMP/dz2_ref.bin" "$TMP/dz2_self.bin"
-        if ./zig-out/bin/z build "$DZ2SRC" -o "$TMP/dz2_ref.bin" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$DZ2SRC" -o "$TMP/dz2_ref.bin" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DZ2SRC" -o "$TMP/dz2_self.bin" >/dev/null 2>&1; then
             chmod +x "$TMP/dz2_ref.bin" "$TMP/dz2_self.bin" 2>/dev/null
             ("$TMP/dz2_ref.bin" >"$TMP/dz2_ref.out" 2>"$TMP/dz2_ref.err"); DZ2_REF=$?
@@ -6711,7 +6711,7 @@ fn main() -> !void {
 }
 OVEOF
         rm -f "$TMP/ov_ref.bin" "$TMP/ov_self.bin"
-        if ./zig-out/bin/z build "$OVSRC" -o "$TMP/ov_ref.bin" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$OVSRC" -o "$TMP/ov_ref.bin" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OVSRC" -o "$TMP/ov_self.bin" >/dev/null 2>&1; then
             chmod +x "$TMP/ov_ref.bin" "$TMP/ov_self.bin" 2>/dev/null
             ("$TMP/ov_ref.bin" >"$TMP/ov_ref.out" 2>"$TMP/ov_ref.err"); OV_REF=$?
@@ -6757,7 +6757,7 @@ U64OKEOF
         for pair in "ov64:$O64SRC" "ok64:$U64SRC"; do
             tag=${pair%%:*}; srcf=${pair#*:}
             rm -f "$TMP/o64_ref.bin" "$TMP/o64_self.bin"
-            if ./zig-out/bin/z build "$srcf" -o "$TMP/o64_ref.bin" >/dev/null 2>&1 \
+            if ./zig-out/bin/z build --cc=c "$srcf" -o "$TMP/o64_ref.bin" >/dev/null 2>&1 \
                 && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/o64_self.bin" >/dev/null 2>&1; then
                 chmod +x "$TMP/o64_ref.bin" "$TMP/o64_self.bin" 2>/dev/null
                 ("$TMP/o64_ref.bin" >"$TMP/o64_ref.out" 2>"$TMP/o64_ref.err"); O64_REF=$?
@@ -6799,7 +6799,7 @@ fn main() -> !void {
 }
 MIDEOF
     rm -f "$TMP/mid_ref.bin" "$TMP/mid_self.bin"
-    if ./zig-out/bin/z build "$MIDSRC" -o "$TMP/mid_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$MIDSRC" -o "$TMP/mid_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$MIDSRC" -o "$TMP/mid_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/mid_ref.bin" "$TMP/mid_self.bin" 2>/dev/null
         ("$TMP/mid_ref.bin" >"$TMP/mid_ref.out" 2>/dev/null); MID_REF=$?
@@ -6833,7 +6833,7 @@ fn main() -> !void {
 }
 PWEOF
     rm -f "$TMP/pw_ref.bin" "$TMP/pw_self.bin"
-    if ./zig-out/bin/z build "$PWSRC" -o "$TMP/pw_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$PWSRC" -o "$TMP/pw_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PWSRC" -o "$TMP/pw_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/pw_ref.bin" "$TMP/pw_self.bin" 2>/dev/null
         ("$TMP/pw_ref.bin" >"$TMP/pw_ref.out" 2>/dev/null); PW_REF=$?
@@ -6880,7 +6880,7 @@ fn main() -> !void {
 }
 MPEOF
     rm -f "$TMP/mp_ref.bin" "$TMP/mp_self.bin"
-    if ./zig-out/bin/z build "$MPSRC" -o "$TMP/mp_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$MPSRC" -o "$TMP/mp_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$MPSRC" -o "$TMP/mp_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/mp_ref.bin" "$TMP/mp_self.bin" 2>/dev/null
         ("$TMP/mp_ref.bin" >"$TMP/mp_ref.out" 2>/dev/null); MP_REF=$?
@@ -6918,7 +6918,7 @@ fn main() -> !void {
 }
 OPEOF
     rm -f "$TMP/op_ref.bin" "$TMP/op_self.bin"
-    if ./zig-out/bin/z build "$OPSRC" -o "$TMP/op_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$OPSRC" -o "$TMP/op_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPSRC" -o "$TMP/op_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/op_ref.bin" "$TMP/op_self.bin" 2>/dev/null
         ("$TMP/op_ref.bin" >"$TMP/op_ref.out" 2>/dev/null); OP_REF=$?
@@ -6950,7 +6950,7 @@ fn main() -> !void {
 }
 OPREOF
     rm -f "$TMP/optret.bin" "$TMP/optret.ref"
-    if ! ./zig-out/bin/z build "$OPTRSRC" -o "$TMP/optret.ref" >/dev/null 2>&1; then
+    if ! ./zig-out/bin/z build --cc=c "$OPTRSRC" -o "$TMP/optret.ref" >/dev/null 2>&1; then
         bad "-> ?T: reference build failed"
     elif ! Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTRSRC" -o "$TMP/optret.bin" >"$TMP/optret.log" 2>&1; then
         bad "-> ?T return: --cc=self refused it (M3-293 should support it): $(grep -m1 'E09' "$TMP/optret.log")"
@@ -6988,7 +6988,7 @@ fn main() -> !void {
 }
 FLDEOF
     rm -f "$TMP/fld_ref.bin" "$TMP/fld_self.bin"
-    if ./zig-out/bin/z build "$FLDSRC" -o "$TMP/fld_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FLDSRC" -o "$TMP/fld_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FLDSRC" -o "$TMP/fld_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fld_ref.bin" "$TMP/fld_self.bin" 2>/dev/null
         ("$TMP/fld_ref.bin" >"$TMP/fld_ref.out" 2>/dev/null); FLD_REF=$?
@@ -7024,7 +7024,7 @@ fn main() -> !void {
 }
 FOREOF
     rm -f "$TMP/for_ref.bin" "$TMP/for_self.bin"
-    if ./zig-out/bin/z build "$FORSRC" -o "$TMP/for_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FORSRC" -o "$TMP/for_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FORSRC" -o "$TMP/for_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/for_ref.bin" "$TMP/for_self.bin" 2>/dev/null
         ("$TMP/for_ref.bin" >"$TMP/for_ref.out" 2>/dev/null); FOR_REF=$?
@@ -7079,7 +7079,7 @@ RWOKEOF
     for pair in "ov:$RWSRC" "ok:$RWOK"; do
         tag=${pair%%:*}; srcf=${pair#*:}
         rm -f "$TMP/rw_ref.bin" "$TMP/rw_self.bin"
-        if ./zig-out/bin/z build "$srcf" -o "$TMP/rw_ref.bin" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$srcf" -o "$TMP/rw_ref.bin" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$srcf" -o "$TMP/rw_self.bin" >/dev/null 2>&1; then
             chmod +x "$TMP/rw_ref.bin" "$TMP/rw_self.bin" 2>/dev/null
             ("$TMP/rw_ref.bin" >"$TMP/rw_ref.out" 2>/dev/null); RW_REF=$?
@@ -7145,7 +7145,7 @@ fn main() -> !void {
 }
 REFDEOF
     rm -f "$TMP/refd_ref.bin" "$TMP/refd_self.bin"
-    if ./zig-out/bin/z build "$OPTSRC" -o "$TMP/refd_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$OPTSRC" -o "$TMP/refd_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$OPTSRC" -o "$TMP/refd_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/refd_ref.bin" "$TMP/refd_self.bin" 2>/dev/null
         REFD_REF=$("$TMP/refd_ref.bin" 2>/dev/null | tr -d '\n')
@@ -7250,7 +7250,7 @@ fn main() -> !void {
 FV3EOF
     FV_FAIL=0
     # (i) 后向引用 + 带标注的间接调用：必须**编得出来**且与参考逐字节一致
-    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FV1" -o "$TMP/fnv1.bin" >"$TMP/fnv1.log" 2>&1         && ./zig-out/bin/z build "$FV1" -o "$TMP/fnvr1.bin" >/dev/null 2>&1; then
+    if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FV1" -o "$TMP/fnv1.bin" >"$TMP/fnv1.log" 2>&1         && ./zig-out/bin/z build --cc=c "$FV1" -o "$TMP/fnvr1.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fnv1.bin" "$TMP/fnvr1.bin" 2>/dev/null
         ( "$TMP/fnv1.bin" >"$TMP/fnv1.out" 2>&1 )
         ( "$TMP/fnvr1.bin" >"$TMP/fnvr1.out" 2>&1 )
@@ -7359,7 +7359,7 @@ SC4EOF
     for f in "$SCOPES"/outer.z "$SCOPES"/param.z "$SCOPES"/nested.z "$SCOPES"/mixed.z; do
         n=$(basename "$f" .z)
         rm -f "$SCOPES/$n.ref" "$SCOPES/$n.self"
-        if ./zig-out/bin/z build "$f" -o "$SCOPES/$n.ref" >/dev/null 2>&1 \
+        if ./zig-out/bin/z build --cc=c "$f" -o "$SCOPES/$n.ref" >/dev/null 2>&1 \
             && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$f" -o "$SCOPES/$n.self" >/dev/null 2>&1; then
             chmod +x "$SCOPES/$n.ref" "$SCOPES/$n.self" 2>/dev/null
             "$SCOPES/$n.ref" >"$SCOPES/$n.refout" 2>/dev/null
@@ -7510,7 +7510,7 @@ TFEOF
     # (a) `orelse` 直接接在 `text.find` 家族调用上：**现在支持**（参考也支持），
     #     结果是一个标量（语义 = some ? payload : 右侧表达式）。与参考逐字节比。
     rm -f "$TMP/tfo_ref.bin" "$TMP/tfo_self.bin"
-    if ./zig-out/bin/z build "$TFSRC" -o "$TMP/tfo_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TFSRC" -o "$TMP/tfo_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TFSRC" -o "$TMP/tfo_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/tfo_ref.bin" "$TMP/tfo_self.bin" 2>/dev/null
         "$TMP/tfo_ref.bin" >"$TMP/tfo_ref.out" 2>/dev/null
@@ -7558,7 +7558,7 @@ fn main() -> !void {
 }
 TFUEOF
     rm -f "$TMP/tfu_ref.bin" "$TMP/tfu_self.bin"
-    if ./zig-out/bin/z build "$TMP/textfind_unwrap.z" -o "$TMP/tfu_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TMP/textfind_unwrap.z" -o "$TMP/tfu_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_unwrap.z" -o "$TMP/tfu_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/tfu_ref.bin" "$TMP/tfu_self.bin" 2>/dev/null
         "$TMP/tfu_ref.bin" >"$TMP/tfu_ref.out" 2>/dev/null
@@ -7588,7 +7588,7 @@ fn main() -> !void {
 }
 TEPEOF
     rm -f "$TMP/tep_ref.bin" "$TMP/tep_self.bin"
-    if ./zig-out/bin/z build "$TMP/textfind_exprpos.z" -o "$TMP/tep_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TMP/textfind_exprpos.z" -o "$TMP/tep_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_exprpos.z" -o "$TMP/tep_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/tep_ref.bin" "$TMP/tep_self.bin" 2>/dev/null
         "$TMP/tep_ref.bin" >"$TMP/tep_ref.out" 2>/dev/null
@@ -7613,7 +7613,7 @@ fn main() -> !void {
 }
 TFN2EOF
     rm -f "$TMP/tfu2_ref.bin" "$TMP/tfu2_self.bin"
-    if ./zig-out/bin/z build "$TMP/textfind_unwrap_null.z" -o "$TMP/tfu2_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TMP/textfind_unwrap_null.z" -o "$TMP/tfu2_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/textfind_unwrap_null.z" -o "$TMP/tfu2_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/tfu2_ref.bin" "$TMP/tfu2_self.bin" 2>/dev/null
         ("$TMP/tfu2_ref.bin" >/dev/null 2>"$TMP/tfu2_ref.err"); TFU_REF=$?
@@ -7646,7 +7646,7 @@ fn main() -> !void {
 }
 TOKEOF
     rm -f "$TMP/textfind_ok.ref" "$TMP/textfind_ok.self"
-    if ./zig-out/bin/z build "$TOKSRC" -o "$TMP/textfind_ok.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TOKSRC" -o "$TMP/textfind_ok.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TOKSRC" -o "$TMP/textfind_ok.self" >/dev/null 2>&1; then
         chmod +x "$TMP/textfind_ok.ref" "$TMP/textfind_ok.self" 2>/dev/null
         "$TMP/textfind_ok.ref" >"$TMP/textfind_ok.refout" 2>/dev/null
@@ -7746,7 +7746,7 @@ fn main() -> !void {
 }
 FLSEOF
     rm -f "$TMP/fls_ref.bin" "$TMP/fls_self.bin"
-    if ./zig-out/bin/z build "$FLS" -o "$TMP/fls_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FLS" -o "$TMP/fls_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FLS" -o "$TMP/fls_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fls_ref.bin" "$TMP/fls_self.bin" 2>/dev/null
         "$TMP/fls_ref.bin" >"$TMP/fls_ref.out" 2>/dev/null
@@ -7829,7 +7829,7 @@ fn main() -> !void {
 }
 FFSEOF
     rm -f "$TMP/ffs_ref.bin" "$TMP/ffs_self.bin"
-    if ./zig-out/bin/z build "$FFS" -o "$TMP/ffs_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FFS" -o "$TMP/ffs_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FFS" -o "$TMP/ffs_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/ffs_ref.bin" "$TMP/ffs_self.bin" 2>/dev/null
         "$TMP/ffs_ref.bin" >"$TMP/ffs_ref.out" 2>/dev/null
@@ -7855,7 +7855,7 @@ if [ -x "$TMP/zself" ]; then
     SH_SRC="$ROOT/tests/cases/hello.z"
     rm -f "$TMP/h89_self.bin" "$TMP/h89_ref.bin"
     if Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SH_SRC" -o "$TMP/h89_self.bin" >/dev/null 2>&1 \
-        && ./zig-out/bin/z build "$SH_SRC" -o "$TMP/h89_ref.bin" >/dev/null 2>&1; then
+        && ./zig-out/bin/z build --cc=c "$SH_SRC" -o "$TMP/h89_ref.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/h89_self.bin" "$TMP/h89_ref.bin" 2>/dev/null
         "$TMP/h89_self.bin" >"$TMP/h89_self.out" 2>/dev/null
         "$TMP/h89_ref.bin" >"$TMP/h89_ref.out" 2>/dev/null
@@ -7933,7 +7933,7 @@ fn main() -> !void {
 }
 ARSEOF
     rm -f "$TMP/ars_ref.bin" "$TMP/ars_self.bin"
-    if ./zig-out/bin/z build "$ARS" -o "$TMP/ars_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$ARS" -o "$TMP/ars_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$ARS" -o "$TMP/ars_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/ars_ref.bin" "$TMP/ars_self.bin" 2>/dev/null
         "$TMP/ars_ref.bin" >"$TMP/ars_ref.out" 2>/dev/null
@@ -7966,7 +7966,7 @@ fn main() -> !void {
 }
 AOOEOF
     rm -f "$TMP/aoo_ref.bin" "$TMP/aoo_self.bin"
-    if ./zig-out/bin/z build "$TMP/arena_oom.z" -o "$TMP/aoo_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TMP/arena_oom.z" -o "$TMP/aoo_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/arena_oom.z" -o "$TMP/aoo_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/aoo_ref.bin" "$TMP/aoo_self.bin" 2>/dev/null
         "$TMP/aoo_ref.bin" >"$TMP/aoo_ref.out" 2>/dev/null
@@ -8158,7 +8158,7 @@ fn main() -> i32 {
 }
 FPSEOF
     rm -f "$TMP/fps_ref.bin" "$TMP/fps_self.bin"
-    if ./zig-out/bin/z build "$FPS" -o "$TMP/fps_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FPS" -o "$TMP/fps_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FPS" -o "$TMP/fps_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fps_ref.bin" "$TMP/fps_self.bin" 2>/dev/null
         "$TMP/fps_ref.bin" >"$TMP/fps_ref.out" 2>/dev/null
@@ -8227,7 +8227,7 @@ fn main() -> i32 {
 }
 FRSEOF
     rm -f "$TMP/fnr_ref.bin" "$TMP/fnr_self.bin"
-    if ./zig-out/bin/z build "$FRS" -o "$TMP/fnr_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FRS" -o "$TMP/fnr_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FRS" -o "$TMP/fnr_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fnr_ref.bin" "$TMP/fnr_self.bin" 2>/dev/null
         "$TMP/fnr_ref.bin" >"$TMP/fnr_ref.out" 2>/dev/null
@@ -8256,7 +8256,7 @@ fn main() -> i32 {
 }
 FNFEOF
     rm -f "$TMP/fnf_ref.bin" "$TMP/fnf_self.bin"
-    if ./zig-out/bin/z build "$TMP/fnfield.z" -o "$TMP/fnf_ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TMP/fnfield.z" -o "$TMP/fnf_ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TMP/fnfield.z" -o "$TMP/fnf_self.bin" >/dev/null 2>&1; then
         chmod +x "$TMP/fnf_ref.bin" "$TMP/fnf_self.bin" 2>/dev/null
         "$TMP/fnf_ref.bin" >"$TMP/fnf_ref.out" 2>/dev/null
@@ -8361,7 +8361,7 @@ if [ -x "$TMP/zself" ]; then
     mv_bad=0; mv_msg=""
     mv_same() { # $1 = 名字 $2 = 源文件名（相对 $MV）
         rm -f "$MV/$1.rbin" "$MV/$1.sbin"
-        if ! ( cd "$MV" && "$Z" build "$2" -o "$MV/$1.rbin" ) >"$MV/$1.rlog" 2>&1; then
+        if ! ( cd "$MV" && "$Z" build --cc=c "$2" -o "$MV/$1.rbin" ) >"$MV/$1.rlog" 2>&1; then
             mv_bad=1; mv_msg="$mv_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$MV" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -8622,7 +8622,7 @@ if [ -x "$TMP/zself" ]; then
     wp_bad=0; wp_msg=""
     wp_same() { # $1 = 名字 $2 = 源文件名
         rm -f "$WP/$1.rbin" "$WP/$1.sbin"
-        if ! ( cd "$WP" && "$Z" build "$2" -o "$WP/$1.rbin" ) >"$WP/$1.rlog" 2>&1; then
+        if ! ( cd "$WP" && "$Z" build --cc=c "$2" -o "$WP/$1.rbin" ) >"$WP/$1.rlog" 2>&1; then
             wp_bad=1; wp_msg="$wp_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$WP" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -8927,7 +8927,7 @@ if [ -x "$TMP/zself" ]; then
     sp_bad=0; sp_msg=""
     sp_same() { # $1 = 名字 $2 = 源文件名
         rm -f "$SP/$1.rbin" "$SP/$1.sbin"
-        if ! ( cd "$SP" && "$Z" build "$2" -o "$SP/$1.rbin" ) >"$SP/$1.rlog" 2>&1; then
+        if ! ( cd "$SP" && "$Z" build --cc=c "$2" -o "$SP/$1.rbin" ) >"$SP/$1.rlog" 2>&1; then
             sp_bad=1; sp_msg="$sp_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$SP" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -9173,7 +9173,7 @@ if [ -x "$TMP/zself" ]; then
         echo "}"
     } > "$NM/a_structs.z"
     # 契约变更（M3-288）：`FE_MAX_STRUCTS` 8 → 32、`FE_MAX_ERRORS` 8 → 16，9 个不再超预算。
-    if ./zig-out/bin/z build "$NM/a_structs.z" -o "$NM/a_structs.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$NM/a_structs.z" -o "$NM/a_structs.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$NM/a_structs.z" -o "$NM/a_structs.self" >"$NM/a_structs.log" 2>&1; then
         chmod +x "$NM/a_structs.ref" "$NM/a_structs.self" 2>/dev/null
         "$NM/a_structs.ref" >"$NM/a_structs.rout" 2>&1
@@ -9201,7 +9201,7 @@ if [ -x "$TMP/zself" ]; then
         echo "    io.println(\"ok\");"
         echo "}"
     } > "$NM/b_errors.z"
-    if ./zig-out/bin/z build "$NM/b_errors.z" -o "$NM/b_errors.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$NM/b_errors.z" -o "$NM/b_errors.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$NM/b_errors.z" -o "$NM/b_errors.self" >"$NM/b_errors.log" 2>&1; then
         chmod +x "$NM/b_errors.ref" "$NM/b_errors.self" 2>/dev/null
         "$NM/b_errors.ref" >"$NM/b_errors.rout" 2>&1
@@ -9369,7 +9369,7 @@ if [ -x "$TMP/zself" ]; then
     ag_bad=0; ag_msg=""
     ag_same() { # $1 = 名字 $2 = 源文件名
         rm -f "$AG/$1.rbin" "$AG/$1.sbin"
-        if ! ( cd "$AG" && "$Z" build "$2" -o "$AG/$1.rbin" ) >"$AG/$1.rlog" 2>&1; then
+        if ! ( cd "$AG" && "$Z" build --cc=c "$2" -o "$AG/$1.rbin" ) >"$AG/$1.rlog" 2>&1; then
             ag_bad=1; ag_msg="$ag_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$AG" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -9731,7 +9731,7 @@ fn main() -> !void {
 }
 ZEOF
     # 契约变更（M3-288）：`FE_MAX_DEFERS` 4 → 64，这条不再超预算 → 必须编译且输出一致。
-    if ./zig-out/bin/z build "$AG/b5_defer_budget.z" -o "$AG/b5_defer_budget.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$AG/b5_defer_budget.z" -o "$AG/b5_defer_budget.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$AG/b5_defer_budget.z" -o "$AG/b5_defer_budget.self" >"$AG/b5_defer_budget.log" 2>&1; then
         chmod +x "$AG/b5_defer_budget.ref" "$AG/b5_defer_budget.self" 2>/dev/null
         "$AG/b5_defer_budget.ref" >"$AG/b5_defer_budget.rout" 2>&1
@@ -9840,7 +9840,7 @@ if [ -x "$TMP/zself" ]; then
     fn_bad=0; fn_msg=""
     fn_same() {
         rm -f "$FN/$1.rbin" "$FN/$1.sbin"
-        if ! ( cd "$FN" && "$Z" build "$2" -o "$FN/$1.rbin" ) >"$FN/$1.rlog" 2>&1; then
+        if ! ( cd "$FN" && "$Z" build --cc=c "$2" -o "$FN/$1.rbin" ) >"$FN/$1.rlog" 2>&1; then
             fn_bad=1; fn_msg="$fn_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$FN" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -10023,7 +10023,7 @@ if [ -x "$TMP/zself" ]; then
     fl_bad=0; fl_msg=""
     fl_same() {
         rm -f "$FL/$1.rbin" "$FL/$1.sbin"
-        if ! ( cd "$FL" && "$Z" build "$2" -o "$FL/$1.rbin" ) >"$FL/$1.rlog" 2>&1; then
+        if ! ( cd "$FL" && "$Z" build --cc=c "$2" -o "$FL/$1.rbin" ) >"$FL/$1.rlog" 2>&1; then
             fl_bad=1; fl_msg="$fl_msg; $1(reference build failed)"; return
         fi
         if ! ( cd "$FL" && env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
@@ -10360,7 +10360,7 @@ fn main() -> i32 {
 ZEOF
     tx_bad=0; tx_msg=""
     # ① ELF：与参考逐字节一致
-    if ./zig-out/bin/z build "$TX/a1_text.z" -o "$TX/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$TX/a1_text.z" -o "$TX/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$TX/a1_text.z" -o "$TX/s.bin" >"$TX/s.log" 2>&1; then
         chmod +x "$TX/r.bin" "$TX/s.bin" 2>/dev/null
         ( "$TX/r.bin" >"$TX/r.out" 2>&1 ); tx_rr=$?
@@ -10435,7 +10435,7 @@ fn main() -> i32 {
 }
 ZEOF
     cr_bad=0; cr_msg=""
-    if ./zig-out/bin/z build "$CR/a1_core.z" -o "$CR/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$CR/a1_core.z" -o "$CR/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CR/a1_core.z" -o "$CR/s.bin" >"$CR/s.log" 2>&1; then
         chmod +x "$CR/r.bin" "$CR/s.bin" 2>/dev/null
         ( "$CR/r.bin" >"$CR/r.out" 2>&1 ); cr_rr=$?
@@ -10556,7 +10556,7 @@ fn main() -> i32 {
 }
 ZEOF
     fs_bad=0; fs_msg=""
-    if ./zig-out/bin/z build "$FS/a1_fs.z" -o "$FS/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FS/a1_fs.z" -o "$FS/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FS/a1_fs.z" -o "$FS/s.bin" >"$FS/s.log" 2>&1; then
         chmod +x "$FS/r.bin" "$FS/s.bin" 2>/dev/null
         ( cd /home/ZLanguage && "$FS/r.bin" >"$FS/r.out" 2>&1 ); fs_rr=$?
@@ -10679,7 +10679,7 @@ fn main() -> i32 {
 }
 ZEOF
     hb_bad=0; hb_msg=""
-    if ./zig-out/bin/z build "$HP/hb.z" -o "$HP/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$HP/hb.z" -o "$HP/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$HP/hb.z" -o "$HP/s.bin" >"$HP/s.log" 2>&1; then
         chmod +x "$HP/r.bin" "$HP/s.bin" 2>/dev/null
         "$HP/r.bin" >"$HP/r.out" 2>&1; hb_rr=$?
@@ -10748,7 +10748,7 @@ fn main() -> i32 {
 }
 ZEOF
     ca_bad=0; ca_msg=""
-    if ./zig-out/bin/z build "$CA/ca.z" -o "$CA/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$CA/ca.z" -o "$CA/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$CA/ca.z" -o "$CA/s.bin" >"$CA/s.log" 2>&1; then
         chmod +x "$CA/r.bin" "$CA/s.bin" 2>/dev/null
         "$CA/r.bin" >"$CA/r.out" 2>&1; ca_rr=$?
@@ -10813,7 +10813,7 @@ fn main() -> i32 {
 }
 ZEOF
     sf_bad=0; sf_msg=""
-    if ./zig-out/bin/z build "$SF/f.z" -o "$SF/r.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$SF/f.z" -o "$SF/r.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SF/f.z" -o "$SF/s.bin" >"$SF/s.log" 2>&1; then
         chmod +x "$SF/r.bin" "$SF/s.bin" 2>/dev/null
         "$SF/r.bin" >"$SF/r.out" 2>&1; sf_rr=$?
@@ -10884,7 +10884,7 @@ fn main() -> i32 {
 ZEOF
     sed "s|INPATH|\"$FR/in.txt\"|; s|EMPTYPATH|\"$FR/empty.txt\"|" "$FR/r.z" > "$FR/r2.z"
     fr_bad=0; fr_msg=""
-    if ./zig-out/bin/z build "$FR/r2.z" -o "$FR/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FR/r2.z" -o "$FR/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FR/r2.z" -o "$FR/self.bin" >"$FR/self.log" 2>&1; then
         chmod +x "$FR/ref.bin" "$FR/self.bin" 2>/dev/null
         "$FR/ref.bin" >"$FR/ref.out" 2>&1; fr_rr=$?
@@ -10939,7 +10939,7 @@ ZEOF
     sed "s|SZPATH|\"$FW/sz.txt\"|; s|OUTPATH|\"$FW/out.txt\"|" "$FW/w.z" > "$FW/w2.z"
     fw_bad=0; fw_msg=""
     rm -f "$FW/out.txt"
-    if ./zig-out/bin/z build "$FW/w2.z" -o "$FW/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FW/w2.z" -o "$FW/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FW/w2.z" -o "$FW/self.bin" >"$FW/self.log" 2>&1; then
         chmod +x "$FW/ref.bin" "$FW/self.bin" 2>/dev/null
         rm -f "$FW/out.txt"; "$FW/ref.bin" >"$FW/ref.out" 2>&1; fw_rr=$?; cp -f "$FW/out.txt" "$FW/ref.file" 2>/dev/null || : > "$FW/ref.file"
@@ -11020,7 +11020,7 @@ fn main() -> i32 {
 }
 ZEOF
     pw_bad=0; pw_msg=""
-    if ./zig-out/bin/z build "$PWD8/pw.z" -o "$PWD8/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$PWD8/pw.z" -o "$PWD8/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PWD8/pw.z" -o "$PWD8/self.bin" >"$PWD8/self.log" 2>&1; then
         chmod +x "$PWD8/ref.bin" "$PWD8/self.bin" 2>/dev/null
         "$PWD8/ref.bin" >"$PWD8/ref.out" 2>&1; pw_rr=$?
@@ -11072,7 +11072,7 @@ fn main() -> i32 {
 }
 ZEOF
     sa_bad=0; sa_msg=""
-    if ./zig-out/bin/z build "$SA/a1.z" -o "$SA/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$SA/a1.z" -o "$SA/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a1.z" -o "$SA/self.bin" >"$SA/self.log" 2>&1; then
         chmod +x "$SA/ref.bin" "$SA/self.bin" 2>/dev/null
         "$SA/ref.bin" >"$SA/ref.out" 2>&1; sa_rr=$?
@@ -11118,7 +11118,7 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    if ./zig-out/bin/z build "$SA/a3.z" -o "$SA/a3.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$SA/a3.z" -o "$SA/a3.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$SA/a3.z" -o "$SA/a3.bin" >"$SA/a3.log" 2>&1; then
         chmod +x "$SA/a3.ref" "$SA/a3.bin" 2>/dev/null
         "$SA/a3.ref" >"$SA/a3.rout" 2>&1
@@ -11157,7 +11157,7 @@ fn main() -> i32 {
 }
 ZEOF
     pr_bad=0; pr_msg=""
-    if ./zig-out/bin/z build "$PR/a1.z" -o "$PR/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$PR/a1.z" -o "$PR/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a1.z" -o "$PR/self.bin" >"$PR/self.log" 2>&1; then
         chmod +x "$PR/ref.bin" "$PR/self.bin" 2>/dev/null
         for nargs in 0 1 3; do
@@ -11196,7 +11196,7 @@ fn main() -> i32 {
     return 0;
 }
 ZEOF
-    if ./zig-out/bin/z build "$PR/a2.z" -o "$PR/a2.ref" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$PR/a2.z" -o "$PR/a2.ref" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PR/a2.z" -o "$PR/a2.bin" >"$PR/a2.log" 2>&1; then
         chmod +x "$PR/a2.ref" "$PR/a2.bin" 2>/dev/null
         "$PR/a2.ref" ALPHA BETA >"$PR/a2.rout" 2>&1; pr_rr=$?
@@ -11270,7 +11270,7 @@ fn main() -> !void {
 }
 ZEOF
     iv_bad=0; iv_msg=""
-    if ./zig-out/bin/z build "$VG2/letif.z" -o "$VG2/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$VG2/letif.z" -o "$VG2/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$VG2/letif.z" -o "$VG2/self.bin" >"$VG2/self.log" 2>&1; then
         chmod +x "$VG2/ref.bin" "$VG2/self.bin" 2>/dev/null
         "$VG2/ref.bin" >"$VG2/ref.out" 2>&1; iv_rr=$?
@@ -11337,7 +11337,7 @@ fn main() -> i32 {
 }
 ZEOF
     br_bad=0; br_msg=""
-    if ./zig-out/bin/z build "$BR/a1.z" -o "$BR/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$BR/a1.z" -o "$BR/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$BR/a1.z" -o "$BR/self.bin" >"$BR/self.log" 2>&1; then
         chmod +x "$BR/ref.bin" "$BR/self.bin" 2>/dev/null
         "$BR/ref.bin" >"$BR/ref.out" 2>&1; br_rr=$?
@@ -11401,7 +11401,7 @@ fn main() -> i32 {
 }
 ZEOF
     ar_bad=0; ar_msg=""
-    if ./zig-out/bin/z build "$AR/a1.z" -o "$AR/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$AR/a1.z" -o "$AR/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$AR/a1.z" -o "$AR/self.bin" >"$AR/self.log" 2>&1; then
         chmod +x "$AR/ref.bin" "$AR/self.bin" 2>/dev/null
         "$AR/ref.bin" >"$AR/ref.out" 2>&1; ar_rr=$?
@@ -11476,7 +11476,7 @@ fn main() -> i32 {
 }
 ZEOF
     dp_bad=0; dp_msg=""
-    if ./zig-out/bin/z build "$DP/a1.z" -o "$DP/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$DP/a1.z" -o "$DP/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DP/a1.z" -o "$DP/self.bin" >"$DP/self.log" 2>&1; then
         chmod +x "$DP/ref.bin" "$DP/self.bin" 2>/dev/null
         "$DP/ref.bin" >"$DP/ref.out" 2>&1; dp_rr=$?
@@ -11522,7 +11522,7 @@ ZEOF
         && chmod +x "$S2/boot.bin" 2>/dev/null \
         && "$S2/boot.bin" "$S2/prog.bin" "@$S2/c.z" >"$S2/b2.log" 2>&1 \
         && chmod +x "$S2/prog.bin" 2>/dev/null; then
-        if ./zig-out/bin/z build "$S2/c.z" -o "$S2/ref.bin" >/dev/null 2>&1; then
+        if ./zig-out/bin/z build --cc=c "$S2/c.z" -o "$S2/ref.bin" >/dev/null 2>&1; then
             chmod +x "$S2/ref.bin" 2>/dev/null
             "$S2/ref.bin" >"$S2/ref.out" 2>&1
             "$S2/prog.bin" >"$S2/prog.out" 2>&1
@@ -11581,7 +11581,7 @@ fn main() -> i32 {
 }
 ZEOF
     fa_bad=0; fa_msg=""
-    if ./zig-out/bin/z build "$FA/a1.z" -o "$FA/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$FA/a1.z" -o "$FA/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$FA/a1.z" -o "$FA/self.bin" >"$FA/self.log" 2>&1; then
         chmod +x "$FA/ref.bin" "$FA/self.bin" 2>/dev/null
         "$FA/ref.bin" >"$FA/ref.out" 2>&1; fa_rr=$?
@@ -11627,7 +11627,7 @@ fn main() -> i32 {
 }
 ZEOF
     es_bad=0; es_msg=""
-    if ./zig-out/bin/z build "$ES/a1.z" -o "$ES/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$ES/a1.z" -o "$ES/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$ES/a1.z" -o "$ES/self.bin" >"$ES/self.log" 2>&1; then
         chmod +x "$ES/ref.bin" "$ES/self.bin" 2>/dev/null
         "$ES/ref.bin" >"$ES/ref.out" 2>&1; es_rr=$?
@@ -11689,7 +11689,7 @@ fn main() -> i32 {
 }
 ZEOF
     dv_bad=0; dv_msg=""
-    if ./zig-out/bin/z build "$DV/a1.z" -o "$DV/ref.bin" >"$DV/ref.log" 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$DV/a1.z" -o "$DV/ref.bin" >"$DV/ref.log" 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$DV/a1.z" -o "$DV/self.bin" >"$DV/self.log" 2>&1; then
         chmod +x "$DV/ref.bin" "$DV/self.bin" 2>/dev/null
         "$DV/ref.bin" >"$DV/ref.out" 2>&1; dv_rr=$?
@@ -11740,7 +11740,7 @@ fn main() -> i32 {
 }
 ZEOF
     po_bad=0; po_msg=""
-    if ./zig-out/bin/z build "$PO/a1.z" -o "$PO/ref.bin" >/dev/null 2>&1 \
+    if ./zig-out/bin/z build --cc=c "$PO/a1.z" -o "$PO/ref.bin" >/dev/null 2>&1 \
         && Z_SELF_BACKEND="$TMP/zself" ./zig-out/bin/z build --cc=self "$PO/a1.z" -o "$PO/self.bin" >"$PO/self.log" 2>&1; then
         chmod +x "$PO/ref.bin" "$PO/self.bin" 2>/dev/null
         "$PO/ref.bin" >"$PO/ref.out" 2>&1; po_rr=$?
@@ -11857,7 +11857,7 @@ if [ -x "$TMP/zself" ]; then
         printf 'module main;\nimport std.io;\nfn add2(a: i64, b: i64) -> i64 { return a + b; }\nfn main() -> i32 {\n    var s: i64 = 0;\n    var t: i64 = 0;\n    var i: i64 = 0;\n    %s\n    io.print_int(s); io.newline();\n    io.print_int(t); io.newline();\n    return 0;\n}\n' \
             "$gbody" > "$TMP/$gname.z"
         # 参考通道
-        if ! "$Z" build "$TMP/$gname.z" -o "$TMP/$gname.ref" >"$TMP/$gname.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$TMP/$gname.z" -o "$TMP/$gname.ref" >"$TMP/$gname.reflog" 2>&1; then
             gp_bad="$gp_bad $gname:ref-build"
             continue
         fi
@@ -11920,7 +11920,7 @@ fn main() -> i32 {
 }
 ZEOF
     f64_bad=""
-    if ! "$Z" build "$TMP/f64num.z" -o "$TMP/f64num.ref" >"$TMP/f64num.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/f64num.z" -o "$TMP/f64num.ref" >"$TMP/f64num.reflog" 2>&1; then
         f64_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/f64num.bin" "@$TMP/f64num.z" >"$TMP/f64num.selflog" 2>&1; then
         f64_bad="self-build:$(tail -1 "$TMP/f64num.selflog")"
@@ -12033,7 +12033,7 @@ if [ $? -ne 0 ]; then
 else
     chmod +x "$TMP/closedsum.self" 2>/dev/null
     "$TMP/closedsum.self" > "$TMP/closedsum.selfout" 2>&1 || true
-    if "$Z" build "$csrc" -o "$TMP/closedsum.ref" >/dev/null 2>&1; then
+    if "$Z" build --cc=c "$csrc" -o "$TMP/closedsum.ref" >/dev/null 2>&1; then
         chmod +x "$TMP/closedsum.ref" 2>/dev/null
         "$TMP/closedsum.ref" > "$TMP/closedsum.refout" 2>&1 || true
         if diff -q "$TMP/closedsum.refout" "$TMP/closedsum.selfout" >/dev/null; then
@@ -12104,7 +12104,7 @@ if [ $? -ne 0 ]; then
 else
     chmod +x "$TMP/cfovf.self" 2>/dev/null
     so=$("$TMP/cfovf.self" 2>&1); sval=$?
-    "$Z" build "$ovfsrc" -o "$TMP/cfovf.ref" >/dev/null 2>&1
+    "$Z" build --cc=c "$ovfsrc" -o "$TMP/cfovf.ref" >/dev/null 2>&1
     chmod +x "$TMP/cfovf.ref" 2>/dev/null
     ro=$("$TMP/cfovf.ref" 2>&1); rval=$?
     if [ "$sval" -eq "$rval" ] && printf '%s' "$so" | grep -q "integer overflow"; then
@@ -12127,7 +12127,7 @@ fi
 #         但公式里的 `cnt*(cnt-1)*(2cnt-1)` = 1.6e19 装不下 —— 没有 `js` 回退就会
 #         **假 panic**。这条钉的就是"`i < 0` 整段让给普通循环"。
 sqsrc="$ROOT/tests/selfhost/progs/opt_closedform_sq.z"
-"$Z" build "$sqsrc" -o "$TMP/cfsq.ref" >/dev/null 2>&1
+"$Z" build --cc=c "$sqsrc" -o "$TMP/cfsq.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$sqsrc" -o "$TMP/cfsq.self" >/dev/null 2>&1
 if [ -x "$TMP/cfsq.ref" ] && [ -x "$TMP/cfsq.self" ]; then
     chmod +x "$TMP/cfsq.ref" "$TMP/cfsq.self" 2>/dev/null
@@ -12167,7 +12167,7 @@ cf6case() {
     cnm=$1
     cwant=$2
     cgrep=$3
-    "$Z" build "$TMP/cf6_$cnm.z" -o "$TMP/cf6_$cnm.ref" >/dev/null 2>&1 || { bad "closed-form squares ($cnm): reference build failed"; return; }
+    "$Z" build --cc=c "$TMP/cf6_$cnm.z" -o "$TMP/cf6_$cnm.ref" >/dev/null 2>&1 || { bad "closed-form squares ($cnm): reference build failed"; return; }
     "$Z" build --cc=self "$TMP/cf6_$cnm.z" -o "$TMP/cf6_$cnm.self" >/dev/null 2>&1 || { bad "closed-form squares ($cnm): self channel refused to build"; return; }
     chmod +x "$TMP/cf6_$cnm.ref" "$TMP/cf6_$cnm.self" 2>/dev/null
     cro=$("$TMP/cf6_$cnm.ref" 2>&1)
@@ -12294,7 +12294,7 @@ pq() {
     # 第 4 个参数 = 1 才允许"参考绕回 / 我们陷阱"的**缺陷存档**分支（只给附 645 那两条已知
     # 参考缺陷用；别的用例必须两侧同 rc 同输出）
     parchive=${4:-0}
-    "$Z" build "$TMP/px_$pnm.z" -o "$TMP/px_$pnm.ref" >/dev/null 2>&1 || { bad "overflow exactness ($pnm): reference build failed"; return; }
+    "$Z" build --cc=c "$TMP/px_$pnm.z" -o "$TMP/px_$pnm.ref" >/dev/null 2>&1 || { bad "overflow exactness ($pnm): reference build failed"; return; }
     "$Z" build --cc=self "$TMP/px_$pnm.z" -o "$TMP/px_$pnm.self" >/dev/null 2>&1 || { bad "overflow exactness ($pnm): self channel refused to build"; return; }
     chmod +x "$TMP/px_$pnm.ref" "$TMP/px_$pnm.self" 2>/dev/null
     pro=$("$TMP/px_$pnm.ref" 2>&1)
@@ -12406,7 +12406,7 @@ pq i64neg 134 "integer overflow" 1
 #      ③ **真的变快**：同一次运行里编一个"非闭式孪生"（体内多一条语句 ⇒ 检测必然回退），
 #         要求闭式版 **≤ 孪生的 1/3**（相对判据，负载下不误报 —— 附 646 的教训）。
 pwsrc="$ROOT/tests/selfhost/progs/opt_closedform_pow2.z"
-"$Z" build "$pwsrc" -o "$TMP/pw2.ref" >/dev/null 2>&1
+"$Z" build --cc=c "$pwsrc" -o "$TMP/pw2.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$pwsrc" -o "$TMP/pw2.self" >/dev/null 2>&1
 if [ -x "$TMP/pw2.ref" ] && [ -x "$TMP/pw2.self" ]; then
     chmod +x "$TMP/pw2.ref" "$TMP/pw2.self" 2>/dev/null
@@ -12571,7 +12571,7 @@ fi
 #      本节钉住：**该陷阱的必须陷阱**、**该算对的必须算对**（后者也由
 #      `opt_closedform_cnt.z` 的 13 个钉值覆盖）。
 cntsrc="$ROOT/tests/selfhost/progs/opt_closedform_cnt.z"
-"$Z" build "$cntsrc" -o "$TMP/cnt.ref" >/dev/null 2>&1
+"$Z" build --cc=c "$cntsrc" -o "$TMP/cnt.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$cntsrc" -o "$TMP/cnt.self" >/dev/null 2>&1
 if [ -x "$TMP/cnt.ref" ] && [ -x "$TMP/cnt.self" ]; then
     chmod +x "$TMP/cnt.ref" "$TMP/cnt.self" 2>/dev/null
@@ -12739,7 +12739,7 @@ pq cnt_cancel3 0 "^1016627959945224192$"
 #      修法（`fe_mul_follows` / `fe_lit_ends_stmt` / `fe_lit_ends_cmp`）：字面量后面若还有
 #      同层或更紧的运算符，就把整段让给通用表达式解析器。本节钉住 18 个值。
 ltvsrc="$ROOT/tests/selfhost/progs/lit_times_var.z"
-"$Z" build "$ltvsrc" -o "$TMP/ltv.ref" >/dev/null 2>&1
+"$Z" build --cc=c "$ltvsrc" -o "$TMP/ltv.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$ltvsrc" -o "$TMP/ltv.self" >/dev/null 2>&1
 if [ -x "$TMP/ltv.ref" ] && [ -x "$TMP/ltv.self" ]; then
     chmod +x "$TMP/ltv.ref" "$TMP/ltv.self" 2>/dev/null
@@ -12821,7 +12821,7 @@ pq ltv_cmp 0 "lt"
 #      绝不打印"差不多的数"（那是静默错值）。
 #      算法：`docs/print_f_reference.z`；机器码的可审计模型：`tools/print_f_seq.py`。
 pfsrc="$ROOT/tests/selfhost/progs/print_float_fixed.z"
-"$Z" build "$pfsrc" -o "$TMP/pfok.ref" >/dev/null 2>&1
+"$Z" build --cc=c "$pfsrc" -o "$TMP/pfok.ref" >/dev/null 2>&1
 "$Z" build --cc=self "$pfsrc" -o "$TMP/pfok.self" >/dev/null 2>&1
 if [ -x "$TMP/pfok.self" ] && [ -x "$TMP/pfok.ref" ]; then
     "$TMP/pfok.ref" > "$TMP/pfok.refout" 2>&1
@@ -12914,7 +12914,7 @@ ZW
             echo "  -- print_float($pv): --cc=self refused to build (must build then ud2)"
             pfbad=1
         fi
-        "$Z" build "$TMP/pfbad.z" -o "$TMP/pfbad.ref" >/dev/null 2>&1
+        "$Z" build --cc=c "$TMP/pfbad.z" -o "$TMP/pfbad.ref" >/dev/null 2>&1
         if [ -x "$TMP/pfbad.ref" ]; then
             pfref="$pfref $("$TMP/pfbad.ref" 2>/dev/null)"
             rm -f "$TMP/pfbad.ref"
@@ -12937,7 +12937,7 @@ fi
 #      由我们自己的后端编出来）编译 `tests/selfhost/progs/` 全部用例，与参考逐字节比对。
 #      这与 `ccself_diff.sh` 互补：那个验的是后端，这个验的是**编出来的编译器**。
 if [ ! -x "$ROOT/zig-out/bin/zself" ]; then
-    "$Z" build "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
+    "$Z" build --cc=c "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
 fi
 svout=$(sh "$ROOT/tools/selfhost_validate.sh" 2>&1)
 svrc=$?
@@ -13000,7 +13000,7 @@ if [ -x "$TMP/zself" ]; then
     af64="$ROOT/tests/selfhost/progs/opt_arrf64.z"
     af64_bad=""
     rm -f "$TMP/arrf64.bin"
-    if ! "$Z" build "$af64" -o "$TMP/arrf64.ref" >"$TMP/arrf64.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$af64" -o "$TMP/arrf64.ref" >"$TMP/arrf64.reflog" 2>&1; then
         af64_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/arrf64.bin" "@$af64" >"$TMP/arrf64.selflog" 2>&1; then
         af64_bad="self-build:$(tail -1 "$TMP/arrf64.selflog")"
@@ -13037,7 +13037,7 @@ if [ -x "$TMP/zself" ]; then
     sf64="$ROOT/tests/selfhost/progs/opt_slicef64.z"
     sf64_bad=""
     rm -f "$TMP/slicef64.bin"
-    if ! "$Z" build "$sf64" -o "$TMP/slicef64.ref" >"$TMP/slicef64.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$sf64" -o "$TMP/slicef64.ref" >"$TMP/slicef64.reflog" 2>&1; then
         sf64_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/slicef64.bin" "@$sf64" >"$TMP/slicef64.selflog" 2>&1; then
         sf64_bad="self-build:$(tail -1 "$TMP/slicef64.selflog")"
@@ -13074,7 +13074,7 @@ if [ -x "$TMP/zself" ]; then
     finf="$ROOT/tests/selfhost/progs/opt_f64infer.z"
     finf_bad=""
     rm -f "$TMP/f64inf.bin"
-    if ! "$Z" build "$finf" -o "$TMP/f64inf.ref" >"$TMP/f64inf.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$finf" -o "$TMP/f64inf.ref" >"$TMP/f64inf.reflog" 2>&1; then
         finf_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/f64inf.bin" "@$finf" >"$TMP/f64inf.selflog" 2>&1; then
         finf_bad="self-build:$(tail -1 "$TMP/f64inf.selflog")"
@@ -13112,7 +13112,7 @@ if [ -x "$TMP/zself" ]; then
     fcll="$ROOT/tests/selfhost/progs/opt_f64call.z"
     fcll_bad=""
     rm -f "$TMP/f64call.bin"
-    if ! "$Z" build "$fcll" -o "$TMP/f64call.ref" >"$TMP/f64call.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$fcll" -o "$TMP/f64call.ref" >"$TMP/f64call.reflog" 2>&1; then
         fcll_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/f64call.bin" "@$fcll" >"$TMP/f64call.selflog" 2>&1; then
         fcll_bad="self-build:$(tail -1 "$TMP/f64call.selflog")"
@@ -13151,7 +13151,7 @@ if [ -x "$TMP/zself" ]; then
     fcmp="$ROOT/tests/selfhost/progs/opt_f64compound.z"
     fcmp_bad=""
     rm -f "$TMP/f64cmp.bin"
-    if ! "$Z" build "$fcmp" -o "$TMP/f64cmp.ref" >"$TMP/f64cmp.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$fcmp" -o "$TMP/f64cmp.ref" >"$TMP/f64cmp.reflog" 2>&1; then
         fcmp_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/f64cmp.bin" "@$fcmp" >"$TMP/f64cmp.selflog" 2>&1; then
         fcmp_bad="self-build:$(tail -1 "$TMP/f64cmp.selflog")"
@@ -13210,7 +13210,7 @@ if [ -x "$TMP/zself" ]; then
     gs_bad=""
     gs="$ROOT/tests/selfhost/progs/generic_scalar.z"
     rm -f "$TMP/gs.bin"
-    if ! "$Z" build "$gs" -o "$TMP/gs.ref" >"$TMP/gs.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$gs" -o "$TMP/gs.ref" >"$TMP/gs.reflog" 2>&1; then
         gs_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/gs.bin" "@$gs" >"$TMP/gs.selflog" 2>&1; then
         gs_bad="self-build:$(tail -1 "$TMP/gs.selflog")"
@@ -13270,8 +13270,8 @@ ZW
         gen_dedup_prog 1 > "$gsd/one.z"
         gen_dedup_prog 20 > "$gsd/many.z"
         gsd_d1=""; gsd_d20=""
-        if "$Z" build "$gsd/one.z" -o "$gsd/one.ref" >"$gsd/one.reflog" 2>&1 &&
-            "$Z" build "$gsd/many.z" -o "$gsd/many.ref" >"$gsd/many.reflog" 2>&1; then
+        if "$Z" build --cc=c "$gsd/one.z" -o "$gsd/one.ref" >"$gsd/one.reflog" 2>&1 &&
+            "$Z" build --cc=c "$gsd/many.z" -o "$gsd/many.ref" >"$gsd/many.reflog" 2>&1; then
             "$TMP/zself" "$gsd/one.bin" "@$gsd/one.z" >"$gsd/one.log" 2>&1 || gs_bad="$gs_bad dedup-one-build"
             "$TMP/zself" "$gsd/many.bin" "@$gsd/many.z" >"$gsd/many.log" 2>&1 || gs_bad="$gs_bad dedup-many-build"
             if [ -f "$gsd/one.bin" ] && [ -f "$gsd/many.bin" ]; then
@@ -13466,7 +13466,7 @@ fn main() -> !void {
 }
 ZEOF
         rm -f "$TMP/gr_noop.bin"
-        if ! "$Z" build "$TMP/gr_noop.z" -o "$TMP/gr_noop.ref" >"$TMP/gr_noop.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$TMP/gr_noop.z" -o "$TMP/gr_noop.ref" >"$TMP/gr_noop.reflog" 2>&1; then
             gs_bad="$gs_bad noop-ref-build"
         elif ! "$TMP/zself" "$TMP/gr_noop.bin" "@$TMP/gr_noop.z" >"$TMP/gr_noop.log" 2>&1; then
             gs_bad="$gs_bad noop-refused:$(tail -1 "$TMP/gr_noop.log")"
@@ -13514,7 +13514,7 @@ if [ -x "$TMP/zself" ]; then
     # (a) 新用例：与参考逐字节一致 + 输出钉死
     ow="$ROOT/tests/selfhost/progs/opt_widelit.z"
     rm -f "$TMP/ow.bin"
-    if ! "$Z" build "$ow" -o "$TMP/ow.ref" >"$TMP/ow.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$ow" -o "$TMP/ow.ref" >"$TMP/ow.reflog" 2>&1; then
         ow_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/ow.bin" "@$ow" >"$TMP/ow.selflog" 2>&1; then
         ow_bad="self-build:$(tail -1 "$TMP/ow.selflog")"
@@ -13557,7 +13557,7 @@ fn main() -> !void {
 }
 ZEOF
     rm -f "$TMP/ow_min.bin"
-    if ! "$Z" build "$TMP/ow_min.z" -o "$TMP/ow_min.ref" >"$TMP/ow_min.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/ow_min.z" -o "$TMP/ow_min.ref" >"$TMP/ow_min.reflog" 2>&1; then
         ow_bad="$ow_bad min-ref-build"
     elif ! "$TMP/zself" "$TMP/ow_min.bin" "@$TMP/ow_min.z" >"$TMP/ow_min.log" 2>&1; then
         ow_bad="$ow_bad min-self-build"
@@ -13579,7 +13579,7 @@ ZEOF
     ow_trap() {
         wt_n=$((wt_n + 1))
         rm -f "$TMP/wt.bin"
-        if ! "$Z" build "$1" -o "$TMP/wt.ref" >"$TMP/wt.reflog" 2>&1; then
+        if ! "$Z" build --cc=c "$1" -o "$TMP/wt.ref" >"$TMP/wt.reflog" 2>&1; then
             ow_bad="$ow_bad trap-$2(ref-build)"
             return
         fi
@@ -13761,7 +13761,7 @@ if [ -x "$TMP/zself" ]; then
     # (a) 新用例：泛型 struct + 方法（两个实例）、多字段、泛型 enum + match、作形参/返回值
     ga="$ROOT/tests/selfhost/progs/generic_agg.z"
     rm -f "$TMP/ga.bin"
-    if ! "$Z" build "$ga" -o "$TMP/ga.ref" >"$TMP/ga.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$ga" -o "$TMP/ga.ref" >"$TMP/ga.reflog" 2>&1; then
         ga_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/ga.bin" "@$ga" >"$TMP/ga.selflog" 2>&1; then
         ga_bad="self-build:$(tail -1 "$TMP/ga.selflog")"
@@ -13944,7 +13944,7 @@ if [ -x "$TMP/zself" ]; then
     # (a) 新用例：8 种位点逐字节对拍 + 11 行钉死
     sb="$ROOT/tests/selfhost/progs/struct_byvalue.z"
     rm -f "$TMP/sb.bin"
-    if ! "$Z" build "$sb" -o "$TMP/sb.ref" >"$TMP/sb.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$sb" -o "$TMP/sb.ref" >"$TMP/sb.reflog" 2>&1; then
         sb_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/sb.bin" "@$sb" >"$TMP/sb.selflog" 2>&1; then
         sb_bad="self-build:$(tail -1 "$TMP/sb.selflog")"
@@ -14033,7 +14033,7 @@ if [ -x "$TMP/zself" ]; then
     g3_bad=""
     g3="$ROOT/tests/selfhost/progs/generic_slice.z"
     rm -f "$TMP/g3.bin"
-    if ! "$Z" build "$g3" -o "$TMP/g3.ref" >"$TMP/g3.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$g3" -o "$TMP/g3.ref" >"$TMP/g3.reflog" 2>&1; then
         g3_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/g3.bin" "@$g3" >"$TMP/g3.selflog" 2>&1; then
         g3_bad="self-build:$(tail -1 "$TMP/g3.selflog")"
@@ -14115,7 +14115,7 @@ ZEOF
     # **M3-293 起**泛型 `-> ?T` 返回已支持（见门禁 143），所以这里从"必须被拒"改成
     # "必须与参考逐字节一致"—— 同一批能力的两面钉法。
     rm -f "$TMP/g3o.bin" "$TMP/g3o.ref"
-    if ! "$Z" build "$TMP/g3_opt.z" -o "$TMP/g3o.ref" >/dev/null 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/g3_opt.z" -o "$TMP/g3o.ref" >/dev/null 2>&1; then
         g3_bad="$g3_bad opt-return(ref-build)"
     elif ! "$TMP/zself" "$TMP/g3o.bin" "@$TMP/g3_opt.z" >"$TMP/g3o.log" 2>&1; then
         g3_bad="$g3_bad opt-return(refused: $(grep -m1 'E09' "$TMP/g3o.log" | head -c 50))"
@@ -14151,7 +14151,7 @@ if [ -x "$TMP/zself" ]; then
     # (a) 新用例：?i32 / ?f64 / ?bool / ?char × 有值/无值 + orelse + 泛型 ?T
     g4="$ROOT/tests/selfhost/progs/generic_optional.z"
     rm -f "$TMP/g4.bin"
-    if ! "$Z" build "$g4" -o "$TMP/g4.ref" >"$TMP/g4.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$g4" -o "$TMP/g4.ref" >"$TMP/g4.reflog" 2>&1; then
         g4_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/g4.bin" "@$g4" >"$TMP/g4.selflog" 2>&1; then
         g4_bad="self-build:$(tail -1 "$TMP/g4.selflog")"
@@ -14191,7 +14191,7 @@ ZW
         "$TMP/gz.bin" > "$TMP/gz.selfout" 2>&1 || true
         "$TMP/gz.refbin" > "$TMP/gz.refout" 2>&1 || true
         if [ ! -x "$TMP/gz.refbin" ]; then
-            if ! "$Z" build "$gz" -o "$TMP/gz.refbin" >"$TMP/gz.reflog" 2>&1; then
+            if ! "$Z" build --cc=c "$gz" -o "$TMP/gz.refbin" >"$TMP/gz.reflog" 2>&1; then
                 g4_bad="$g4_bad generics.z(ref-build)"
             else
                 chmod +x "$TMP/gz.refbin"
@@ -14285,7 +14285,7 @@ strwok=0
 strwbad=""
 for sf in "$TMP"/sa1.z "$TMP"/sa2.z "$TMP"/sa3.z "$TMP"/sa4.z "$TMP"/sa5.z; do
     rm -f "$TMP/sa.ref" "$TMP/sa.bin" "$TMP/sa.rout" "$TMP/sa.sout"
-    "$Z" build "$sf" -o "$TMP/sa.ref" > /dev/null 2>&1
+    "$Z" build --cc=c "$sf" -o "$TMP/sa.ref" > /dev/null 2>&1
     "$Z" build --cc=self "$sf" -o "$TMP/sa.bin" > /dev/null 2>&1
     if [ -x "$TMP/sa.ref" ] && [ -x "$TMP/sa.bin" ]; then
         chmod +x "$TMP/sa.ref" "$TMP/sa.bin" 2>/dev/null
@@ -14324,7 +14324,7 @@ if [ -x "$TMP/zself" ]; then
     gm_bad=""
     gm="$ROOT/tests/selfhost/progs/generic_multi.z"
     rm -f "$TMP/gm.bin"
-    if ! "$Z" build "$gm" -o "$TMP/gm.ref" >"$TMP/gm.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$gm" -o "$TMP/gm.ref" >"$TMP/gm.reflog" 2>&1; then
         gm_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/gm.bin" "@$gm" >"$TMP/gm.selflog" 2>&1; then
         gm_bad="self-build:$(tail -1 "$TMP/gm.selflog")"
@@ -14501,7 +14501,7 @@ ZEOF
 boxed
 ZW
     rm -f "$TMP/gr_ret.ref" "$TMP/gr_ret.bin"
-    if ! "$Z" build "$TMP/gr_ret.z" -o "$TMP/gr_ret.ref" >"$TMP/gr_ret.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/gr_ret.z" -o "$TMP/gr_ret.ref" >"$TMP/gr_ret.reflog" 2>&1; then
         gr_ret_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/gr_ret.bin" "@$TMP/gr_ret.z" >"$TMP/gr_ret.selflog" 2>&1; then
         gr_ret_bad="self-build:$(tail -1 "$TMP/gr_ret.selflog")"
@@ -14541,7 +14541,7 @@ if [ -x "$TMP/zself" ]; then
     e1_bad=""
     efp="$ROOT/tests/selfhost/progs/error_f64_payload.z"
     rm -f "$TMP/efp.bin"
-    if ! "$Z" build "$efp" -o "$TMP/efp.ref" >"$TMP/efp.reflog" 2>&1; then
+    if ! "$Z" build --cc=c "$efp" -o "$TMP/efp.ref" >"$TMP/efp.reflog" 2>&1; then
         e1_bad="ref-build"
     elif ! "$TMP/zself" "$TMP/efp.bin" "@$efp" >"$TMP/efp.selflog" 2>&1; then
         e1_bad="self-build:$(tail -1 "$TMP/efp.selflog")"
@@ -14573,7 +14573,7 @@ ZW
         chmod +x "$TMP/epx.bin"
         "$TMP/epx.bin" > "$TMP/epx.selfout" 2>&1 || true
         if [ ! -e "$TMP/epx.refbin" ]; then
-            "$Z" build "$epx" -o "$TMP/epx.refbin" >/dev/null 2>&1 && chmod +x "$TMP/epx.refbin"
+            "$Z" build --cc=c "$epx" -o "$TMP/epx.refbin" >/dev/null 2>&1 && chmod +x "$TMP/epx.refbin"
         fi
         "$TMP/epx.refbin" > "$TMP/epx.refout" 2>&1 || true
         cmp -s "$TMP/epx.refout" "$TMP/epx.selfout" || e1_bad="$e1_bad cases-error_payload_ext(stdout-diff)"
@@ -14594,7 +14594,7 @@ fi
 #      取的是 IEEE 位模式（2.5 → 4612811918334230528）。这条错值属于"f64 证据"家族，
 #      与定长数组/切片/无标注局部量/复合赋值四条同源。
 printf 'module main;\nimport std.io;\nstruct F { v: f64 }\nfn main() -> i32 {\n    var f: F = F { v: 2.5 };\n    io.print_int(f.v as i64); io.newline();\n    if (f.v > 2.0) { io.print_int(1); } else { io.print_int(0); }\n    io.newline();\n    return 0;\n}\n' > "$TMP/fld.z"
-"$Z" build "$TMP/fld.z" -o "$TMP/fld.ref" > /dev/null 2>&1
+"$Z" build --cc=c "$TMP/fld.z" -o "$TMP/fld.ref" > /dev/null 2>&1
 "$Z" build --cc=self "$TMP/fld.z" -o "$TMP/fld.bin" > /dev/null 2>&1
 if [ -x "$TMP/fld.ref" ] && [ -x "$TMP/fld.bin" ]; then
     "$TMP/fld.ref" > "$TMP/fld.o1" 2>&1
@@ -14631,7 +14631,7 @@ optpin() {
     opname=$1
     opwant=$2
     opsrc="$ROOT/tests/selfhost/progs/$opname.z"
-    if ! "$Z" build "$opsrc" -o "$TMP/$opname.ref" >/dev/null 2>&1; then
+    if ! "$Z" build --cc=c "$opsrc" -o "$TMP/$opname.ref" >/dev/null 2>&1; then
         bad "$opname: reference build failed"
         return
     fi
@@ -14688,7 +14688,7 @@ opttrap() {
     ottag=$1
     otwant=$2
     otmsg=$3
-    if ! "$Z" build "$TMP/opt_$ottag.z" -o "$TMP/opt_$ottag.ref" >/dev/null 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/opt_$ottag.z" -o "$TMP/opt_$ottag.ref" >/dev/null 2>&1; then
         bad "opt trap $ottag: reference build failed"
         return
     fi
@@ -14890,12 +14890,12 @@ fi
 #   (b) 必陷阱清单（R2/R1b/R4/R5 的最小形状）：两通道都 rc=134、stderr 逐字节一致。
 echo "== 140) narrow integer widths: bounds pinned + five must-trap families =="
 if [ ! -x "$ROOT/zig-out/bin/zself" ]; then
-    "$Z" build "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
+    "$Z" build --cc=c "$ROOT/selfhost/calc.z" -o "$ROOT/zig-out/bin/zself" >/dev/null 2>&1
 fi
 wsc="$ROOT/tests/selfhost/progs/width_probe_bounds.z"
 wsc_bad=""
 rm -f "$TMP/ws.self"
-if ! "$Z" build "$wsc" -o "$TMP/ws.ref" >"$TMP/ws.reflog" 2>&1; then
+if ! "$Z" build --cc=c "$wsc" -o "$TMP/ws.ref" >"$TMP/ws.reflog" 2>&1; then
     wsc_bad="ref-build"
 elif ! "$ROOT/zig-out/bin/zself" "$TMP/ws.self" "@$wsc" >"$TMP/ws.selflog" 2>&1; then
     wsc_bad="self-build:$(tail -1 "$TMP/ws.selflog")"
@@ -14942,7 +14942,7 @@ wtrap() {
     wtt=$1
     wtm=$2
     cat > "$TMP/wt_$wtt.z"
-    if ! "$Z" build "$TMP/wt_$wtt.z" -o "$TMP/wt_$wtt.ref" >"$TMP/wt_$wtt.rlog" 2>&1; then
+    if ! "$Z" build --cc=c "$TMP/wt_$wtt.z" -o "$TMP/wt_$wtt.ref" >"$TMP/wt_$wtt.rlog" 2>&1; then
         bad "width trap $wtt: reference build failed: $(head -2 "$TMP/wt_$wtt.rlog")"
         return
     fi
@@ -15076,7 +15076,7 @@ echo "== 148) compound shift assignment (<<= / >>=): full-type matrix vs the ref
 #       复算过一遍（两边一致）—— 所以它钉住的是"语义"，不是"我们自己的另一个后端"。
 sa_p="$ROOT/tests/selfhost/progs/shift_assign.z"
 sa_bad=""
-if ! "$Z" build "$sa_p" -o "$TMP/sa_ref" >"$TMP/sa_rlog" 2>&1; then
+if ! "$Z" build --cc=c "$sa_p" -o "$TMP/sa_ref" >"$TMP/sa_rlog" 2>&1; then
     sa_bad="ref-build: $(head -2 "$TMP/sa_rlog" | tr '\n' ' ')"
 fi
 if ! "$Z" build --cc=self "$sa_p" -o "$TMP/sa_self" >"$TMP/sa_slog" 2>&1; then
@@ -15144,7 +15144,7 @@ done
 #       将来真把它实现出来，这一节要**主动**改成"两通道逐字节一致"，不许悄悄变绿。
 cf2="$ROOT/tests/selfhost/progs/ctrl_fix2.z"
 cf2log=""
-if ! "$Z" build "$cf2" -o "$TMP/cf2.ref" >"$TMP/cf2.reflog" 2>&1; then
+if ! "$Z" build --cc=c "$cf2" -o "$TMP/cf2.ref" >"$TMP/cf2.reflog" 2>&1; then
     cf2log="reference channel failed to build ctrl_fix2.z: $(tail -3 "$TMP/cf2.reflog" | tr '\n' ' ')"
 elif ! "$Z" build --cc=self "$cf2" -o "$TMP/cf2.self" >"$TMP/cf2.selflog" 2>&1; then
     cf2log="--cc=self failed to build ctrl_fix2.z: $(tail -3 "$TMP/cf2.selflog" | tr '\n' ' ')"
@@ -15200,7 +15200,7 @@ fn main() -> i32 {
 }
 ZEOF
 cf2f=""
-if ! "$Z" build "$TMP/cf2_for.z" -o "$TMP/cf2_for.ref" >"$TMP/cf2_for.reflog" 2>&1; then
+if ! "$Z" build --cc=c "$TMP/cf2_for.z" -o "$TMP/cf2_for.ref" >"$TMP/cf2_for.reflog" 2>&1; then
     cf2f="reference channel failed to build the for/continue program: $(tail -3 "$TMP/cf2_for.reflog" | tr '\n' ' ')"
 elif [ "$("$TMP/cf2_for.ref")" != "8" ]; then
     cf2f="reference program printed '$("$TMP/cf2_for.ref")' instead of 8"
@@ -15244,7 +15244,7 @@ fi
 #        stderr 含 `integer overflow`。
 final_min="$ROOT/tests/selfhost/progs/i64min_loop.z"
 ilm=""
-if ! "$Z" build "$final_min" -o "$TMP/ilm.ref" >"$TMP/ilm.rlog" 2>&1; then
+if ! "$Z" build --cc=c "$final_min" -o "$TMP/ilm.ref" >"$TMP/ilm.rlog" 2>&1; then
     ilm="reference build failed: $(head -2 "$TMP/ilm.rlog" | tr '\n' ' ')"
 elif ! "$Z" build --cc=self "$final_min" -o "$TMP/ilm.self" >"$TMP/ilm.slog" 2>&1; then
     ilm="--cc=self build failed: $(head -2 "$TMP/ilm.slog" | tr '\n' ' ')"
@@ -15294,7 +15294,7 @@ fn main() -> i32 {
 }
 ZEOF
 imt=""
-if ! "$Z" build "$TMP/ilm_tr.z" -o "$TMP/ilm_tr.ref" >"$TMP/ilm_tr.rlog" 2>&1; then
+if ! "$Z" build --cc=c "$TMP/ilm_tr.z" -o "$TMP/ilm_tr.ref" >"$TMP/ilm_tr.rlog" 2>&1; then
     imt="reference build failed: $(head -2 "$TMP/ilm_tr.rlog" | tr '\n' ' ')"
 elif ! "$Z" build --cc=self "$TMP/ilm_tr.z" -o "$TMP/ilm_tr.self" >"$TMP/ilm_tr.slog" 2>&1; then
     imt="--cc=self build failed (this is the compile-time self-trap): $(head -2 "$TMP/ilm_tr.slog" | tr '\n' ' ')"
@@ -15383,7 +15383,7 @@ for lt in a b c d; do
     ltfile="$TMP/lt_$lt.z"
     ltbad=""
     rm -f "$TMP/lt.ref" "$TMP/lt.self"
-    "$Z" build "$ltfile" -o "$TMP/lt.ref" >"$TMP/lt.rlog" 2>&1
+    "$Z" build --cc=c "$ltfile" -o "$TMP/lt.ref" >"$TMP/lt.rlog" 2>&1
     ltrc=$?
     "$Z" build --cc=self "$ltfile" -o "$TMP/lt.self" >"$TMP/lt.slog" 2>&1
     ltsc=$?
@@ -15442,7 +15442,7 @@ fn main() -> i32 {
 }
 ZEOF
 ltp=""
-if ! "$Z" build "$TMP/lt_pos.z" -o "$TMP/lt_pos.ref" >"$TMP/lt_pos.rlog" 2>&1; then
+if ! "$Z" build --cc=c "$TMP/lt_pos.z" -o "$TMP/lt_pos.ref" >"$TMP/lt_pos.rlog" 2>&1; then
     ltp="reference build failed: $(head -2 "$TMP/lt_pos.rlog" | tr '\n' ' ')"
 elif ! "$Z" build --cc=self "$TMP/lt_pos.z" -o "$TMP/lt_pos.self" >"$TMP/lt_pos.slog" 2>&1; then
     ltp="--cc=self build failed (false rejection of the i64 upper bound): $(head -2 "$TMP/lt_pos.slog" | tr '\n' ' ')"
@@ -15480,7 +15480,7 @@ fn main() -> i32 {
 }
 ZEOF
 ltn=""
-if ! "$Z" build "$TMP/lt_neg.z" -o "$TMP/lt_neg.ref" >"$TMP/lt_neg.rlog" 2>&1; then
+if ! "$Z" build --cc=c "$TMP/lt_neg.z" -o "$TMP/lt_neg.ref" >"$TMP/lt_neg.rlog" 2>&1; then
     ltn="reference build failed: $(head -2 "$TMP/lt_neg.rlog" | tr '\n' ' ')"
 elif ! "$Z" build --cc=self "$TMP/lt_neg.z" -o "$TMP/lt_neg.self" >"$TMP/lt_neg.slog" 2>&1; then
     ltn="--cc=self build failed (false rejection of a 19-digit negative pattern): $(head -2 "$TMP/lt_neg.slog" | tr '\n' ' ')"
@@ -15534,7 +15534,7 @@ lt2_neg() {
     lt2_phrase=$3
     lt2_bad=""
     rm -f "$TMP/l2.ref" "$TMP/l2.self"
-    "$Z" build "$lt2_file" -o "$TMP/l2.ref" >"$TMP/l2.rlog" 2>&1
+    "$Z" build --cc=c "$lt2_file" -o "$TMP/l2.ref" >"$TMP/l2.rlog" 2>&1
     lt2_rr=$?
     "$Z" build --cc=self "$lt2_file" -o "$TMP/l2.self" >"$TMP/l2.slog" 2>&1
     lt2_ss=$?
@@ -15580,7 +15580,7 @@ lt2_pos() {
     lt2_file=$2
     lt2_want=$3
     lt2_bad=""
-    if ! "$Z" build "$lt2_file" -o "$TMP/l2p.ref" >"$TMP/l2p.rlog" 2>&1; then
+    if ! "$Z" build --cc=c "$lt2_file" -o "$TMP/l2p.ref" >"$TMP/l2p.rlog" 2>&1; then
         lt2_bad="reference build failed: $(head -2 "$TMP/l2p.rlog" | tr '\n' ' ')"
     elif ! "$Z" build --cc=self "$lt2_file" -o "$TMP/l2p.self" >"$TMP/l2p.slog" 2>&1; then
         lt2_bad="--cc=self build failed (FALSE rejection of an in-range length/index): $(head -2 "$TMP/l2p.slog" | tr '\n' ' ')"
@@ -15795,7 +15795,7 @@ nest_pos() {
     nest_file=$2
     nest_want=$3
     nest_bad=""
-    if ! "$Z" build "$nest_file" -o "$TMP/np.ref" >"$TMP/np.rlog" 2>&1; then
+    if ! "$Z" build --cc=c "$nest_file" -o "$TMP/np.ref" >"$TMP/np.rlog" 2>&1; then
         nest_bad="reference build failed: $(head -2 "$TMP/np.rlog" | tr '\n' ' ')"
     elif ! "$Z" build --cc=self "$nest_file" -o "$TMP/np.self" >"$TMP/np.slog" 2>&1; then
         nest_bad="--cc=self build failed: $(head -2 "$TMP/np.slog" | tr '\n' ' ')"
@@ -15933,7 +15933,7 @@ nest_pos "(4) pass + return"          "$TMP/np4.z" "50
 # ---------------------------------------------------------------------------
 xmod_pos() {
     xm_bad=""
-    if ! "$Z" build "$ROOT/tests/cases/xmod_struct_lit.z" -o "$TMP/xm.ref" >"$TMP/xm.rlog" 2>&1; then
+    if ! "$Z" build --cc=c "$ROOT/tests/cases/xmod_struct_lit.z" -o "$TMP/xm.ref" >"$TMP/xm.rlog" 2>&1; then
         xm_bad="reference build failed: $(head -2 "$TMP/xm.rlog" | tr '\n' ' ')"
     elif ! env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
             "$Z" build --cc=self "$ROOT/tests/cases/xmod_struct_lit.z" -o "$TMP/xm.self" >"$TMP/xm.slog" 2>&1; then
@@ -15966,7 +15966,7 @@ xmod_pos
 # ---------------------------------------------------------------------------
 ctp_pos() {
     ct_bad=""
-    if ! "$Z" build "$ROOT/tests/cases/comptime_params.z" -o "$TMP/ctp.ref" >"$TMP/ctp.rlog" 2>&1; then
+    if ! "$Z" build --cc=c "$ROOT/tests/cases/comptime_params.z" -o "$TMP/ctp.ref" >"$TMP/ctp.rlog" 2>&1; then
         ct_bad="reference build failed: $(head -2 "$TMP/ctp.rlog" | tr '\n' ' ')"
     elif ! env Z_SELF_BACKEND="$TMP/zself" PATH=/usr/bin:/bin \
             "$Z" build --cc=self "$ROOT/tests/cases/comptime_params.z" -o "$TMP/ctp.self" >"$TMP/ctp.slog" 2>&1; then

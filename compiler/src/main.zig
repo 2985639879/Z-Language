@@ -85,7 +85,8 @@ const usage_text =
     \\    --ablate-checks       benchmark-only ablation (never ship)
     \\    --emit-c              keep and print the generated C file
     \\    --keep-c              keep the generated C file next to the binary
-    \\    --cc=self             compile through the Z-written backend (no C, no zig cc)
+    \\    --cc=self             require the Z-written backend (no C, no zig cc, no fallback)
+    \\    --cc=c                require the C99 backend (default build tries Z first, then named fallback)
     \\    --deny-selfcheck      with --cc=self: make Z front-end self-check findings fatal
     \\    --deny-frontend       with --cc=self: make reference front-end (lex/parse/check) errors fatal
     \\    --coverage            function-level coverage instrumentation (build/test)
@@ -1366,8 +1367,19 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
                     return 2;
                 };
             } else if (std.mem.eql(u8, a, "--cc=self")) {
-                // 自举后端：不生成 C、不调用 zig cc
+                // 显式自举：严格模式，不支持就失败，不回退。
+                if (opts.cc_c) {
+                    try stderr.writeAll("z build: --cc=self and --cc=c are mutually exclusive\n");
+                    return 2;
+                }
                 opts.cc_self = true;
+            } else if (std.mem.eql(u8, a, "--cc=c")) {
+                // 显式参考通道：差分/尺寸对比使用，不受默认自举影响。
+                if (opts.cc_self) {
+                    try stderr.writeAll("z build: --cc=self and --cc=c are mutually exclusive\n");
+                    return 2;
+                }
+                opts.cc_c = true;
             } else if (a.len > 2 and std.mem.startsWith(u8, a, "-l")) {
                 // M3-338: `-lsqlite3` 透传到 zig cc（链接外部 C 库）。
                 var libs = std.ArrayList([]const u8).init(alloc);

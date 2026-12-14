@@ -42,6 +42,9 @@ pub const BuildOptions = struct {
     /// 改为调用 **Z 写的后端**（`zig-out/bin/zself`，由 `selfhost/calc.z` 构建）
     /// 直接产出可执行文件。仅支持后端已实现的子集（见 docs/self-hosting.md）。
     cc_self: bool = false,
+    /// 显式 `z build --cc=c`：强制参考 C99 后端。两个 flag 都缺省时，
+    /// 普通 `z build` 先尝试 Z 后端，只有具名 E0901 拒绝才回退 C。
+    cc_c: bool = false,
     /// `z build --cc=self --deny-frontend`：把**参考前端**（lexer/parser/checker）的错误
     /// 升级为硬失败。默认是**告警**——`--cc=self` 的历史契约是"Z 后端直接吃源码、
     /// 有自己的可接受子集"（`tests/selfhost/ccself/*.zsrc` 就是这种后端方言），
@@ -1143,8 +1146,7 @@ fn ciTotalSize(alloc: std.mem.Allocator, root_dir: []const u8, path: []const u8,
     return total;
 }
 
-fn cacheHashImportClosure(alloc: std.mem.Allocator, h: anytype, root_dir: []const u8,
-    path: []const u8, depth: u32) void {
+fn cacheHashImportClosure(alloc: std.mem.Allocator, h: anytype, root_dir: []const u8, path: []const u8, depth: u32) void {
     if (depth > 3) return;
     const ph = ci_hash_path(path);
     var s: usize = 0;
@@ -1557,7 +1559,7 @@ fn selfCheck(alloc: std.mem.Allocator, opts: BuildOptions) !void {
 /// `z build selfhost/calc.z -o zig-out/bin/zself` 一次性构建（引导步骤）。
 /// **注意**：只有后端已实现的子集能编译；超出子集时后端返回非零，这里统一报
 /// `error.CompileFailed`，并如实提示"该源文件超出 --cc=self 当前支持的子集"。
-fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
+fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions, allow_named_fallback: bool) ![]const u8 {
     const out = opts.output orelse blk: {
         const base = std.fs.path.basename(opts.input);
         const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
@@ -1581,8 +1583,13 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         backend = std.fmt.bufPrint(&backend_buf, "{s}/zself", .{dir}) catch "zig-out/bin/zself";
     } else |_| {}
     std.fs.cwd().access(backend, .{}) catch {
-        std.debug.print(
-            "z build --cc=self: self-hosted backend not found at '{s}'.\n" ++
+        if (allow_named_fallback) {
+            // 干净检出/构建 Zig 引导编译器时还没有 zself。明确报告这次
+            // bootstrap 回退；显式 --cc=self 仍然失败，绝不假装走了 Z 后端。
+            std.debug.print("z build: self-hosted backend unavailable at '{s}'; falling back to C\n", .{backend});
+            return error.SelfHostedUnsupported;
+        }
+        std.debug.print("z build --cc=self: self-hosted backend not found at '{s}'.\n" ++
             "  build it once with: z build selfhost/calc.z -o zig-out/bin/zself\n" ++
             "  (that bootstrap step still uses zig cc; compiling YOUR program does not)\n", .{backend});
         return error.CompileFailed;
@@ -1603,15 +1610,13 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         _ = compileUnit(alloc, root, opts.input, dep_roots, null) catch |e| {
             if (e != error.CompileFailed) return e;
             if (opts.deny_frontend) {
-                std.debug.print(
-                    "z build --cc=self --deny-frontend: the reference front-end rejected this program\n" ++
+                std.debug.print("z build --cc=self --deny-frontend: the reference front-end rejected this program\n" ++
                     "  (diagnostics above). --cc=self swaps the BACK-END only; with --deny-frontend the\n" ++
                     "  reference lexer/parser/checker are authoritative, so nothing that the reference\n" ++
                     "  rejects can be built here.\n", .{});
                 return error.CompileFailed;
             }
-            std.debug.print(
-                "z build --cc=self: warning: the reference front-end rejects this program (diagnostics\n" ++
+            std.debug.print("z build --cc=self: warning: the reference front-end rejects this program (diagnostics\n" ++
                 "  above), but the Z backend will still try. This is the historical `--cc=self` contract:\n" ++
                 "  the Z backend consumes source directly and has its own accepted subset. Pass\n" ++
                 "  --deny-frontend to make reference front-end errors fatal (recommended for new code).\n", .{});
@@ -1660,19 +1665,28 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
         } else |_| {}
     }
     const src_arg = try std.fmt.allocPrint(alloc, "@{s}", .{opts.input});
-    var child = std.process.Child.init(&.{ backend, out, src_arg }, alloc);
-    child.stdout_behavior = .Inherit;
-    child.stderr_behavior = .Inherit;
-    const term = child.spawnAndWait() catch |e| {
+    // 默认 auto 模式必须看见后端诊断：只有明确的 E0901 是“不支持，可回退”。
+    // 其它非零退出（包括无诊断失败）绝不能被误判成不支持而静默换成 C。
+    const result = std.process.Child.run(.{
+        .allocator = alloc,
+        .argv = &.{ backend, out, src_arg },
+        .max_output_bytes = 64 * 1024 * 1024,
+    }) catch |e| {
         std.debug.print("z build --cc=self: failed to run backend: {s}\n", .{@errorName(e)});
         return error.CompileFailed;
     };
-    switch (term) {
+    if (result.stdout.len != 0) std.io.getStdOut().writer().writeAll(result.stdout) catch {};
+    if (result.stderr.len != 0) std.io.getStdErr().writer().writeAll(result.stderr) catch {};
+    switch (result.term) {
         .Exited => |code| if (code != 0) {
-            std.debug.print(
-            "z build --cc=self: the Z backend could not compile this program.\n" ++
-            "  --cc=self currently supports a subset (functions, structs, arrays, control flow,\n" ++
-            "  string/number output, recursion). See docs/self-hosting.md for the exact list.\n", .{});
+            const named_refusal = std.mem.indexOf(u8, result.stderr, "E0901") != null;
+            if (allow_named_fallback and named_refusal) {
+                std.debug.print("z build: self-hosted doesn't support this shape (E0901); falling back to C\n", .{});
+                return error.SelfHostedUnsupported;
+            }
+            std.debug.print("z build --cc=self: the Z backend could not compile this program.\n" ++
+                "  --cc=self currently supports a subset (functions, structs, arrays, control flow,\n" ++
+                "  string/number output, recursion). See docs/self-hosting.md for the exact list.\n", .{});
             return error.CompileFailed;
         },
         else => return error.CompileFailed,
@@ -1694,17 +1708,44 @@ fn buildSelfHosted(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
     return out;
 }
 
+/// Options whose semantics are implemented by the C pipeline but are not
+/// forwarded to `zself`. Auto mode must not silently ignore them and produce
+/// an artifact for the wrong target / without requested instrumentation.
+fn cOnlyOption(opts: BuildOptions) ?[]const u8 {
+    if (opts.emit_c or opts.keep_c) return "--emit-c/--keep-c";
+    if (opts.stats) return "--stats";
+    if (opts.coverage) return "--coverage";
+    if (opts.target != null) return "--target";
+    if (opts.link_libs.len != 0) return "external link libraries";
+    if (opts.timing) return "--timing";
+    if (opts.debug_info) return "--debug-info";
+    if (opts.ablate_checks) return "--ablate-checks";
+    if (opts.monomorph_budget != null) return "--monomorph-budget";
+    if (opts.build_dir != null) return "an isolated build directory";
+    if (opts.dep_roots != null) return "injected dependency roots";
+    return null;
+}
+
 /// Backward-compatible build API: path only; timing data via buildTimed.
 ///
-/// **严格语义（M3-288 第 154 轮）**：这里**没有**"自举后端不行就回退 zig cc"的兜底。
-/// 目标是"不需要 Zig"——一旦允许静默回退，Zig 就永远是必需的，而且缺口会被藏起来
-/// （"看起来能自举"与"实际能自举"脱钩）。所以只有两条路：
-///   * `z build`               —— 参考通道（生成 C99 + `zig cc`）；
-///   * `z build --cc=self`     —— Z 后端直出 x86-64，不支持就**具名拒绝 E0901**。
-/// 自举完成度的度量是 `tools/ccself_diff.sh` 的 `refused` 计数：把它压到 0 才算真正
-/// 不需要 Zig。**不要**在这里加任何自动回退。
+/// 后端选择：
+///   * `z build`           —— 先试 Z 后端；只有具名 E0901 拒绝才明确回退 C；
+///   * `z build --cc=self` —— 严格 Z 后端，任何失败都报错，绝不回退；
+///   * `z build --cc=c`    —— 严格参考 C99 后端（差分与尺寸对比使用）。
+/// auto 模式对 C-only options 或后端尚未引导的情况明确回退 C；异常退出或无诊断失败仍然报错。
+/// `z test` 的测试 Runner 只能由 C 通道生成，因此保留其原有通道。
 pub fn build(alloc: std.mem.Allocator, opts: BuildOptions) ![]const u8 {
-    const path = if (opts.cc_self) try buildSelfHosted(alloc, opts) else (try buildTimed(alloc, opts)).path;
+    const path = if (opts.cc_self)
+        try buildSelfHosted(alloc, opts, false)
+    else if (opts.cc_c or opts.test_mode)
+        (try buildTimed(alloc, opts)).path
+    else if (cOnlyOption(opts)) |reason| blk: {
+        std.debug.print("z build: self-hosted doesn't support {s}; falling back to C\n", .{reason});
+        break :blk (try buildTimed(alloc, opts)).path;
+    } else buildSelfHosted(alloc, opts, true) catch |e| switch (e) {
+        error.SelfHostedUnsupported => (try buildTimed(alloc, opts)).path,
+        else => return e,
+    };
     // **构建后自动清扫**（M3-288 第 237 轮）：`zig-out` 根目录的散落文件、以及 `build/`
     // 里超过 1 小时的中间产物，在这里顺手清掉 —— 不需要谁记得跑 `tools/clean.sh`。
     // 只删**可重建**的东西；`zig-out/bin/`（构建产物）与 `.zbuild-cache` 的条目一律不动
@@ -2187,7 +2228,7 @@ test "pipeline: root/toolchain discovery and cc args" {
     _ = findRuntimeDir(alloc, root) catch return error.SkipZigTest;
     const zig = try findZig(alloc, root);
     try std.testing.expect(zig.len > 0);
-    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false, null, false);
+    const link_args = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, false, null, false, &.{});
     const obj_args = try runtimeObjArgs(alloc, zig, .ReleaseSafe, "runtime", "build/zrt_a_static.o", .static, null, false);
     var saw_std = false;
     var saw_obj = false;
@@ -2213,7 +2254,7 @@ test "pipeline: root/toolchain discovery and cc args" {
     // §8.4.2: runtime object compile must NOT apply the ablation macro.
     for (obj_args) |a| try std.testing.expect(!std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS"));
     // §8.4.2 ablation: `--ablate-checks` must reach zig cc as a -D flag.
-    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true, null, false);
+    const ablated = try ccArgs(alloc, zig, .ReleaseSafe, "runtime", "build/a.c", "build/zrt_a_static.o", "build/a", .static, true, null, false, &.{});
     var saw_ablate = false;
     for (ablated) |a| {
         if (std.mem.eql(u8, a, "-DZRT_ABLATE_CHECKS")) saw_ablate = true;

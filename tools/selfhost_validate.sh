@@ -22,7 +22,7 @@ skip=0
 for f in tests/selfhost/progs/*.z; do
     b=${f##*/}
     b=${b%.z}
-    if ! "$Z" build "$f" -o "$TMP/sv_$b.ref" >/dev/null 2>&1; then
+    if ! "$Z" build --cc=c "$f" -o "$TMP/sv_$b.ref" >/dev/null 2>&1; then
         skip=$((skip + 1))
         continue
     fi
