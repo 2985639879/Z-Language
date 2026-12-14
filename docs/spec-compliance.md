@@ -17595,3 +17595,30 @@ libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql
 **平台层核心 Z 化** ✓（`runtime/zrt_core.z`，附 710）
 **"全部完成自举"**：编译工具链 ✓ + 默认后端 ✓ + 平台层核心 ✓
 **剩余**：C 运行时**非核心面**（alloc 计数、错误注册表、UTF-8、SIMD find）的 Z 化 ✗（后续切片）
+
+## 附 712：M3-341（2026-12-14）— **平台层 Z 化第二片**：C 运行时**非核心面** Z 化（2124 行）
+
+### 一、新增（`runtime/zrt_core.z`，667 → 2124 行）
+
+- **alloc 计数**：`zrt_alloc_count`/`alloc_bytes`/`alloc_reset`（relaxed atomic ✓）
+- **自定义错误注册表**：`zrt_register_errors`/`error_code`（纯静态 512 项、追加/上限/重名优先级/uncaught 名）✓
+- **UTF-8**：`zrt_utf8_decode`/`encode` ✓
+- **SIMD find**：SSE2 `zrt_find_sse2`，接入 `find_simd`/`find`/`find_from`/`contains` ✓
+
+### 二、与 C 运行时**逐字节一致**（我复核）
+
+| 套件 | 结果 |
+|---|---|
+| noncore | stdout/stderr **cmp=0**（SHA256 out=818c667b…）✅ |
+| UTF-8（全部 0..0x110001 码点 × cap0..4 + 100 万随机解码）| **cmp=0** ✅ |
+| find（254465 用例含页尾保护）| **cmp=0** ✅ |
+| core | **cmp=0** ✅ |
+| 五类 panic | C/Z 均 **rc=134**、stdout/stderr **cmp=0** ✅ |
+| musl static noncore | **cmp=0** ✅ |
+| SSE2 反汇编 | `movdqu`/`pcmpeqb`/`pand` ✅ |
+| `z check` / `z fmt --check` | ok / rc=0 ✅ |
+
+### 三、至此（M3-341）
+
+**平台层 Z 化**：核心（panic/print/alloc/str）✓ + 非核心面（alloc 计数/错误注册表/UTF-8/SIMD find）✓
+**C 运行时其它非核心面**（网络/线程/时间等）仍未 Z 化 ✗（后续切片）

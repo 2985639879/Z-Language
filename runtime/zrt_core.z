@@ -11,10 +11,1166 @@ extern fn munmap(addr: [*]u8, len: usize) -> i32;
 extern fn abort() -> void;
 extern fn fflush(stream: *mut u8) -> i32;
 extern fn snprintf(buf: *mut u8, cap: usize, fmt: *mut u8, value: f64) -> i32;
+extern fn __atomic_fetch_add_8(p: *mut u64, value: u64, order: i32) -> u64;
+extern fn __atomic_load_8(p: *mut u64, order: i32) -> u64;
+extern fn __atomic_store_8(p: *mut u64, value: u64, order: i32) -> void;
 
+// The Z source language has no mutable module variables yet. The runtime object
+// build places these const-backed arrays in writable data sections; all access
+// is through these pointers, just like C's static counters and registry.
+const ZRT_STATE: [3]u64 = comptime {
+    [3]u64{ 0, 0, 0 }
+};
+const ZRT_ERRORS_0: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_1: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_2: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_3: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_4: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_5: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_6: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_7: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_8: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_9: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_10: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_11: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_12: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_13: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_14: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
+const ZRT_ERRORS_15: [64]u64 = comptime {
+    [64]u64{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    }
+};
 pub struct ZStrView {
     ptr: *mut u8
     len: usize
+}
+
+pub struct ZrtErrorEntry {
+    code: u32
+    name: [*]u8
+}
+
+fn zrt_state() -> *mut u64 {
+    return (&ZRT_STATE[0]) as *mut u64;
+}
+
+fn zrt_error_slot(i: usize) -> *mut u64 {
+    let slot = (i % 32) * 2;
+    if (i < 32) {
+        return (&ZRT_ERRORS_0[slot]) as *mut u64;
+    }
+    if (i < 64) {
+        return (&ZRT_ERRORS_1[slot]) as *mut u64;
+    }
+    if (i < 96) {
+        return (&ZRT_ERRORS_2[slot]) as *mut u64;
+    }
+    if (i < 128) {
+        return (&ZRT_ERRORS_3[slot]) as *mut u64;
+    }
+    if (i < 160) {
+        return (&ZRT_ERRORS_4[slot]) as *mut u64;
+    }
+    if (i < 192) {
+        return (&ZRT_ERRORS_5[slot]) as *mut u64;
+    }
+    if (i < 224) {
+        return (&ZRT_ERRORS_6[slot]) as *mut u64;
+    }
+    if (i < 256) {
+        return (&ZRT_ERRORS_7[slot]) as *mut u64;
+    }
+    if (i < 288) {
+        return (&ZRT_ERRORS_8[slot]) as *mut u64;
+    }
+    if (i < 320) {
+        return (&ZRT_ERRORS_9[slot]) as *mut u64;
+    }
+    if (i < 352) {
+        return (&ZRT_ERRORS_10[slot]) as *mut u64;
+    }
+    if (i < 384) {
+        return (&ZRT_ERRORS_11[slot]) as *mut u64;
+    }
+    if (i < 416) {
+        return (&ZRT_ERRORS_12[slot]) as *mut u64;
+    }
+    if (i < 448) {
+        return (&ZRT_ERRORS_13[slot]) as *mut u64;
+    }
+    if (i < 480) {
+        return (&ZRT_ERRORS_14[slot]) as *mut u64;
+    }
+    return (&ZRT_ERRORS_15[slot]) as *mut u64;
 }
 
 fn zrt_cstr_len(p: [*]u8) -> usize {
@@ -26,6 +1182,25 @@ fn zrt_cstr_len(p: [*]u8) -> usize {
         n += 1;
     }
     return n;
+}
+
+fn zrt_cstr_eq(a: [*]u8, b: [*]u8) -> bool {
+    if ((a as usize) == 0 or (b as usize) == 0) {
+        return false;
+    }
+    var i: usize = 0;
+    while (true) {
+        let ac = *(a + i);
+        let bc = *(b + i);
+        if (ac != bc) {
+            return false;
+        }
+        if (ac == 0) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn zrt_view(s: str) -> ZStrView {
@@ -408,7 +1583,97 @@ pub fn zrt_error_name(code: u32) -> [*]u8 {
     if (code == 0) {
         return zrt_view("ok").ptr as [*]u8;
     }
+    let state = zrt_state();
+    let count = __atomic_load_8(state + 2, 0) as usize;
+    var i: usize = 0;
+    while (i < count) {
+        let slot = zrt_error_slot(i);
+        if ((__atomic_load_8(slot, 0) as u32) == code) {
+            return (__atomic_load_8(slot + 1, 0) as usize) as [*]u8;
+        }
+        i += 1;
+    }
     return zrt_view("unknown error").ptr as [*]u8;
+}
+
+pub fn zrt_register_errors(entries: [*]ZrtErrorEntry, n: usize) -> void {
+    if ((entries as usize) == 0) {
+        return;
+    }
+    let state = zrt_state();
+    var count = __atomic_load_8(state + 2, 0) as usize;
+    var i: usize = 0;
+    while (i < n and count < 512) {
+        let slot = zrt_error_slot(count);
+        __atomic_store_8(slot, (entries + i).code as u64, 0);
+        __atomic_store_8(slot + 1, ((entries + i).name as usize) as u64, 0);
+        count += 1;
+        i += 1;
+    }
+    __atomic_store_8(state + 2, count as u64, 0);
+}
+
+pub fn zrt_error_code(name: [*]u8) -> u32 {
+    if ((name as usize) == 0) {
+        return 0;
+    }
+    let state = zrt_state();
+    let count = __atomic_load_8(state + 2, 0) as usize;
+    var i: usize = 0;
+    while (i < count) {
+        let slot = zrt_error_slot(i);
+        let entry_name = (__atomic_load_8(slot + 1, 0) as usize) as [*]u8;
+        if (zrt_cstr_eq(entry_name, name)) {
+            return __atomic_load_8(slot, 0) as u32;
+        }
+        i += 1;
+    }
+    let codes: [36]u32 = [36]u32{
+        0xFFFF0001,
+        0xFFFF0002,
+        0xFFFF0003,
+        0xFFFF0004,
+        0xFFFF0005,
+        0xFFFF0006,
+        0xFFFF0007,
+        0xFFFF0008,
+        0xFFFF0009,
+        0xFFFF000A,
+        0xFFFF000B,
+        0xFFFF000C,
+        4294963295,
+        4294963294,
+        4294963293,
+        4294963292,
+        4294963291,
+        4294963290,
+        4294963289,
+        4294963288,
+        4294963287,
+        4294963282,
+        4294963281,
+        4294963280,
+        4294963279,
+        4294963286,
+        4294963285,
+        4294963284,
+        4294963283,
+        4294963266,
+        4294963265,
+        4294963264,
+        4294963263,
+        4294963262,
+        4294963261,
+        0,
+    };
+    i = 0;
+    while (i < 36) {
+        if (zrt_cstr_eq(zrt_error_name(codes[i]), name)) {
+            return codes[i];
+        }
+        i += 1;
+    }
+    return 0;
 }
 
 pub fn zrt_uncaught_error(code: u32) -> void {
@@ -431,7 +1696,23 @@ pub fn zrt_alloc(n: usize) -> [*]u8 {
     }
     let header = base as *mut usize;
     * header = total;
+    let state = zrt_state();
+    let ignored_count = __atomic_fetch_add_8(state, 1, 0);
+    let ignored_bytes = __atomic_fetch_add_8(state + 1, size as u64, 0);
     return base + 16;
+}
+
+pub fn zrt_alloc_count() -> u64 {
+    return __atomic_load_8(zrt_state(), 0);
+}
+
+pub fn zrt_alloc_bytes() -> u64 {
+    return __atomic_load_8(zrt_state() + 1, 0);
+}
+
+pub fn zrt_alloc_reset() -> void {
+    __atomic_store_8(zrt_state(), 0, 0);
+    __atomic_store_8(zrt_state() + 1, 0, 0);
 }
 
 pub fn zrt_free(p: [*]u8, n: usize) -> void {
@@ -572,6 +1853,94 @@ pub fn zrt_str_at(s: ZStrView, i: usize) -> u8 {
     return *(s.ptr + i);
 }
 
+pub fn zrt_utf8_decode(p: [*]u8, len: usize, cp: *mut u32) -> usize {
+    if ((p as usize) == 0 or len == 0 or (cp as usize) == 0) {
+        return 0;
+    }
+    let c = (*(p + 0)) as u32;
+    if (c < 0x80) {
+        *cp = c;
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        if (len < 2 or ((*(p + 1)) & 0xC0) != 0x80) {
+            return 0;
+        }
+        * cp = ((c & 0x1F) << 6) |((*(p + 1)) as u32 & 0x3F);
+        if ((*cp) < 0x80) {
+            return 0;
+        }
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        if (len < 3 or ((*(p + 1)) & 0xC0) != 0x80 or ((*(p + 2)) & 0xC0) != 0x80) {
+            return 0;
+        }
+        * cp = ((c & 0x0F) << 12)| (((*(p + 1)) as u32 & 0x3F) << 6) |((*(p + 2)) as u32 & 0x3F);
+        if ((*cp) < 0x800 or ((*cp) >= 0xD800 and (*cp) <= 0xDFFF)) {
+            return 0;
+        }
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        if (len < 4 or ((*(p + 1)) & 0xC0) != 0x80 or ((*(p + 2)) & 0xC0) != 0x80 or ((*(p + 3))
+            & 0xC0) != 0x80) {
+            return 0;
+        }
+        * cp = ((c & 0x07) << 18)| (((*(p + 1)) as u32 & 0x3F) << 12) |(((*(p + 2)) as u32 &
+            0x3F) << 6)| ((*(p + 3)) as u32 & 0x3F);
+        if ((*cp) < 0x10000 or (*cp) > 0x10FFFF) {
+            return 0;
+        }
+        return 4;
+    }
+    return 0;
+}
+
+pub fn zrt_utf8_encode(cp: u32, dst: [*]u8, cap: usize) -> usize {
+    if ((dst as usize) == 0) {
+        return 0;
+    }
+    if (cp < 0x80) {
+        if (cap < 1) {
+            return 0;
+        }
+        * (dst + 0) = cp as u8;
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (cap < 2) {
+            return 0;
+        }
+        * (dst + 0) = (0xC0 | (cp >> 6)) as u8;
+        * (dst + 1) = (0x80 | (cp & 0x3F)) as u8;
+        return 2;
+    }
+    if (cp >= 0xD800 and cp <= 0xDFFF) {
+        return 0;
+    }
+    if (cp < 0x10000) {
+        if (cap < 3) {
+            return 0;
+        }
+        * (dst + 0) = (0xE0 | (cp >> 12)) as u8;
+        * (dst + 1) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        * (dst + 2) = (0x80 | (cp & 0x3F)) as u8;
+        return 3;
+    }
+    if (cp <= 0x10FFFF) {
+        if (cap < 4) {
+            return 0;
+        }
+        * (dst + 0) = (0xF0 | (cp >> 18)) as u8;
+        * (dst + 1) = (0x80 | ((cp >> 12) & 0x3F)) as u8;
+        * (dst + 2) = (0x80 | ((cp >> 6) & 0x3F)) as u8;
+        * (dst + 3) = (0x80 | (cp & 0x3F)) as u8;
+        return 4;
+    }
+    return 0;
+}
+
 pub fn zrt_str_find_naive_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
     let missing = (~0) as u64 as usize;
     if (start > hlen) {
@@ -609,37 +1978,130 @@ pub fn zrt_str_find_naive_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize
     return missing;
 }
 
+fn zrt_find_sse2(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    let missing = (~0) as u64 as usize;
+    let last = hlen - nlen;
+    let first = *(needle + 0);
+    var i = start;
+    while (i < hlen and i + 16 <= hlen) {
+        var hits: [16]bool = [16]bool{
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+        };
+        var j: usize = 0;
+        while (j < 16) {
+            hits[j] = *(hay + i + j) == first;
+            j += 1;
+        }
+        j = 0;
+        while (j < 16) {
+            if (hits[j]) {
+                let cand = i + j;
+                if (cand > last) {
+                    return missing;
+                }
+                var same = true;
+                var k: usize = 0;
+                while (k < nlen) {
+                    if (*(hay + cand + k) != *(needle + k)) {
+                        same = false;
+                        break;
+                    }
+                    k += 1;
+                }
+                if (same) {
+                    return cand;
+                }
+            }
+            j += 1;
+        }
+        i += 16;
+    }
+    while (i <= last) {
+        if (*(hay + i) == first) {
+            var same = true;
+            var j: usize = 0;
+            while (j < nlen) {
+                if (*(hay + i + j) != *(needle + j)) {
+                    same = false;
+                    break;
+                }
+                j += 1;
+            }
+            if (same) {
+                return i;
+            }
+        }
+        if (i == last) {
+            break;
+        }
+        i += 1;
+    }
+    return missing;
+}
+
 pub fn zrt_str_find_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    let missing = (~0) as u64 as usize;
+    if (start > hlen) {
+        return missing;
+    }
+    if (nlen == 0) {
+        return start;
+    }
+    if ((hay as usize) == 0 or (needle as usize) == 0) {
+        return missing;
+    }
+    if (nlen > hlen - start) {
+        return missing;
+    }
+    if (hlen - start >= 16) {
+        return zrt_find_sse2(hay, hlen, needle, nlen, start);
+    }
     return zrt_str_find_naive_at(hay, hlen, needle, nlen, start);
 }
 
 pub fn zrt_str_find_naive(hay: ZStrView, needle: ZStrView) -> isize {
     let idx = zrt_str_find_naive_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len,
         0);
-    if (idx == ((~0) as u64 as usize)) {
+    if (idx == ((~0) as u64 as usize) or idx > 9223372036854775807) {
         return -1;
     }
     return idx as isize;
 }
 
 pub fn zrt_str_find_simd(hay: ZStrView, needle: ZStrView) -> isize {
-    return zrt_str_find_naive(hay, needle);
+    return zrt_find_from(hay, needle, 0);
 }
 
 pub fn zrt_find(hay: ZStrView, needle: ZStrView) -> isize {
-    return zrt_str_find_naive(hay, needle);
+    return zrt_find_from(hay, needle, 0);
 }
 
 pub fn zrt_find_from(hay: ZStrView, needle: ZStrView, start: usize) -> isize {
     let idx = zrt_str_find_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len, start);
-    if (idx == ((~0) as u64 as usize)) {
+    if (idx == ((~0) as u64 as usize) or idx > 9223372036854775807) {
         return -1;
     }
     return idx as isize;
 }
 
 pub fn zrt_str_contains(hay: ZStrView, needle: ZStrView) -> bool {
-    return zrt_str_find_naive(hay, needle) != -1;
+    return zrt_str_find_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len, 0) != ((~
+        0) as u64 as usize);
 }
 
 pub fn zrt_str_concat(a: ZStrView, b: ZStrView) -> ZStrView {
