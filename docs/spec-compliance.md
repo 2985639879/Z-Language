@@ -17532,3 +17532,34 @@ libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql
 
 ### 五、**发布到 GitHub 需要凭据**（当前环境无 token/gh/SSH ✗）
 库已就绪（可拉取结构 ✓）。推送需要 GitHub token/SSH key —— 向用户索取 ✓
+
+## 附 710：M3-339（2026-12-14）— **平台层 Z 化第一片**：C 运行时**核心**改写为 Z（667 行）
+
+### 一、实现（`runtime/zrt_core.z`，新文件，667 行）
+
+- **panic**：`zrt_panic`/`bounds`/`overflow`/`arithmetic`
+- **输出**：`print`/`println`/`print_i`/`print_u`/`print_f`/`print_b`/`print_ch`、`eprint`/`eprintln`、`flush`、`uncaught_error`
+- **分配**：`zrt_alloc`/`free`/`realloc`（**纯 Z mmap/munmap**，16B 对齐；块头记录映射长度，free 忽略 n；realloc 保前缀）
+- **字符串**：`str_make`/`len`/`is_empty`/`eq`/`cmp`/`starts_with`/`ends_with`/`contains`/`sub`/`slice`/`from`/`at`/`find_naive_at`/`find_at`/`find_naive`/`find_simd`/`find`/`find_from`/`concat` + error_name 映射
+
+### 二、与 C 运行时的**逐字节一致性**（我复核）
+
+| 项 | 结果 |
+|---|---|
+| 同一测试分别链接 C 与 Z 运行时 | stdout/stderr **SHA256 均相同**（`cmp=0`）✅ |
+| musl 静态链接重跑 | 哈希仍**逐字节相同** ✅ |
+| 五种 panic | C/Z 均 **rc=134**，stdout/stderr **cmp=0** ✅ |
+| `z check` / `z fmt --check` | ok / rc=0 ✅ |
+
+### 三、**限制（如实，不冒称完全完成）**
+
+1. `./z build runtime/zrt_core.z` **rc=1、无产物**（codegen 强制要求 main、CLI 无对象模式 ✗）
+2. 普通 Z fn 会生成 `z_` 前缀；extern 与 libc 可变参数原型冲突 ⇒ 当前对象构建用**临时 main + objcopy 恢复 ABI** 的兼容步骤（在 `/tmp/zrt` 完成，未改 compiler/src ✓）
+3. **未 Z 化**：alloc_count/bytes/reset、512 项自定义错误注册表、UTF-8、SIMD 加速、C 运行时其它非核心面 ✗
+4. print 用裸 write（内容/flush 已验证 ✓），与外部 printf 混用时缓冲顺序不承诺完全一致 ✗
+
+### 四、下一步（需要 Lead 在 compiler 侧支持）
+
+- **library/object 模式**（`z build` 可产出对象/库，不强制 main）✗
+- **C-symbol export**（不自动加 `z_` 前缀）✗
+- **extern-varargs**（与 libc 可变参数原型兼容）✗

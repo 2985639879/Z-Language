@@ -1,0 +1,662 @@
+#![unsafe]
+
+//! C runtime core rewritten in Z.
+//!
+//! `ZStrView` has the exact C `zstr` ABI: a pointer followed by `size_t`.
+//! The exported object symbols are named `zrt_*` by the runtime object build.
+
+extern fn write(fd: i32, buf: *mut u8, len: usize) -> isize;
+extern fn mmap(addr: [*]u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> [*]u8;
+extern fn munmap(addr: [*]u8, len: usize) -> i32;
+extern fn abort() -> void;
+extern fn fflush(stream: *mut u8) -> i32;
+extern fn snprintf(buf: *mut u8, cap: usize, fmt: *mut u8, value: f64) -> i32;
+
+pub struct ZStrView {
+    ptr: *mut u8
+    len: usize
+}
+
+fn zrt_cstr_len(p: [*]u8) -> usize {
+    if ((p as usize) == 0) {
+        return 0;
+    }
+    var n: usize = 0;
+    while ((*(p + n)) != 0) {
+        n += 1;
+    }
+    return n;
+}
+
+fn zrt_view(s: str) -> ZStrView {
+    let p = (&s) as *mut ZStrView;
+    return *p;
+}
+
+fn zrt_flush_all() -> void {
+    let ignored = fflush(0 as usize as *mut u8);
+}
+
+fn zrt_write_all(fd: i32, p: *mut u8, n: usize) -> void {
+    var off: usize = 0;
+    while (off < n) {
+        let wrote = write(fd, p + off, n - off);
+        if (wrote <= 0) {
+            return;
+        }
+        off += wrote as usize;
+    }
+}
+
+fn zrt_write_view(fd: i32, s: ZStrView) -> void {
+    if (s.len != 0 and (s.ptr as usize) != 0) {
+        zrt_write_all(fd, s.ptr, s.len);
+    }
+}
+
+pub fn zrt_panic(msg: ZStrView) -> void {
+    zrt_write_view(2, zrt_view("z panic: "));
+    zrt_write_view(2, msg);
+    zrt_write_view(2, zrt_view("\n"));
+    zrt_flush_all();
+    abort();
+}
+
+pub fn zrt_panic_bounds() -> void {
+    zrt_panic(zrt_view("index out of bounds"));
+}
+
+pub fn zrt_panic_overflow() -> void {
+    zrt_panic(zrt_view("integer overflow"));
+}
+
+pub fn zrt_panic_arithmetic(what: [*]u8) -> void {
+    if ((what as usize) == 0) {
+        zrt_panic(zrt_view("arithmetic error"));
+    }
+    zrt_panic(ZStrView { ptr: what as *mut u8, len: zrt_cstr_len(what) });
+}
+
+pub fn zrt_print(s: ZStrView) -> void {
+    zrt_write_view(1, s);
+}
+
+pub fn zrt_println(s: ZStrView) -> void {
+    zrt_print(s);
+    zrt_write_view(1, zrt_view("\n"));
+}
+
+pub fn zrt_print_i(v: i64) -> void {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    var pos: usize = 32;
+    var mag: u64 = 0;
+    if (v < 0) {
+        let shifted: i64 = -(v + 1);
+        mag = (shifted as u64) + 1;
+    } else {
+        mag = v as u64;
+    }
+    if (mag == 0) {
+        pos -= 1;
+        buf[pos] = 48;
+    } else {
+        while (mag != 0) {
+            pos -= 1;
+            buf[pos] = 48 + ((mag % 10) as u8);
+            mag /= 10;
+        }
+    }
+    if (v < 0) {
+        pos -= 1;
+        buf[pos] = 45;
+    }
+    zrt_write_all(1, (&mut buf[0]) as *mut u8 + pos, 32 - pos);
+}
+
+pub fn zrt_print_u(mut v: u64) -> void {
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    var pos: usize = 32;
+    if (v == 0) {
+        pos -= 1;
+        buf[pos] = 48;
+    } else {
+        while (v != 0) {
+            pos -= 1;
+            buf[pos] = 48 + ((v % 10) as u8);
+            v /= 10;
+        }
+    }
+    zrt_write_all(1, (&mut buf[0]) as *mut u8 + pos, 32 - pos);
+}
+
+pub fn zrt_print_f(v: f64) -> void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    var fmt: [3]u8 = [3]u8{ 37, 103, 0 };
+    let n = snprintf((&mut buf[0]) as *mut u8, 64, (&mut fmt[0]) as *mut u8, v);
+    if (n > 0) {
+        var len: usize = n as usize;
+        if (len >= 64) {
+            len = 63;
+        }
+        zrt_write_all(1, (&mut buf[0]) as *mut u8, len);
+    }
+}
+
+pub fn zrt_print_b(v: bool) -> void {
+    if (v) {
+        zrt_write_view(1, zrt_view("true"));
+    } else {
+        zrt_write_view(1, zrt_view("false"));
+    }
+}
+
+pub fn zrt_print_ch(v: char) -> void {
+    var buf: [1]char = [1]char{ v };
+    zrt_write_all(1, (&mut buf[0]) as *mut u8, 1);
+}
+
+pub fn zrt_eprint(s: ZStrView) -> void {
+    zrt_write_view(2, s);
+}
+
+pub fn zrt_eprintln(s: ZStrView) -> void {
+    zrt_eprint(s);
+    zrt_write_view(2, zrt_view("\n"));
+}
+
+pub fn zrt_flush() -> void {
+    zrt_flush_all();
+}
+
+pub fn zrt_error_name(code: u32) -> [*]u8 {
+    if (code == 0xFFFF0001) {
+        return zrt_view("OutOfMemory").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0002) {
+        return zrt_view("cancelled").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0003) {
+        return zrt_view("ThreadLimit").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0004) {
+        return zrt_view("SpawnFailed").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0005) {
+        return zrt_view("ChannelClosed").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0006) {
+        return zrt_view("WouldBlock").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0007) {
+        return zrt_view("ChannelInvalid").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0008) {
+        return zrt_view("HttpInvalid").ptr as [*]u8;
+    }
+    if (code == 0xFFFF0009) {
+        return zrt_view("HttpAddr").ptr as [*]u8;
+    }
+    if (code == 0xFFFF000A) {
+        return zrt_view("HttpStart").ptr as [*]u8;
+    }
+    if (code == 0xFFFF000B) {
+        return zrt_view("HttpStopped").ptr as [*]u8;
+    }
+    if (code == 0xFFFF000C) {
+        return zrt_view("HttpBackpressure").ptr as [*]u8;
+    }
+    if (code == 4294963295) {
+        return zrt_view("FileNotFound").ptr as [*]u8;
+    }
+    if (code == 4294963294) {
+        return zrt_view("FileDenied").ptr as [*]u8;
+    }
+    if (code == 4294963293) {
+        return zrt_view("FileIo").ptr as [*]u8;
+    }
+    if (code == 4294963292) {
+        return zrt_view("FileTooBig").ptr as [*]u8;
+    }
+    if (code == 4294963291) {
+        return zrt_view("FileInvalid").ptr as [*]u8;
+    }
+    if (code == 4294963290) {
+        return zrt_view("NetResolve").ptr as [*]u8;
+    }
+    if (code == 4294963289) {
+        return zrt_view("NetConnect").ptr as [*]u8;
+    }
+    if (code == 4294963288) {
+        return zrt_view("NetIo").ptr as [*]u8;
+    }
+    if (code == 4294963287) {
+        return zrt_view("NetInvalid").ptr as [*]u8;
+    }
+    if (code == 4294963282) {
+        return zrt_view("NetListen").ptr as [*]u8;
+    }
+    if (code == 4294963281) {
+        return zrt_view("NetTimeout").ptr as [*]u8;
+    }
+    if (code == 4294963280) {
+        return zrt_view("RandIo").ptr as [*]u8;
+    }
+    if (code == 4294963279) {
+        return zrt_view("RandInvalid").ptr as [*]u8;
+    }
+    if (code == 4294963286) {
+        return zrt_view("WsProtocol").ptr as [*]u8;
+    }
+    if (code == 4294963285) {
+        return zrt_view("WsTooBig").ptr as [*]u8;
+    }
+    if (code == 4294963284) {
+        return zrt_view("WsIo").ptr as [*]u8;
+    }
+    if (code == 4294963283) {
+        return zrt_view("WsClosed").ptr as [*]u8;
+    }
+    if (code == 4294963266) {
+        return zrt_view("UiOpen").ptr as [*]u8;
+    }
+    if (code == 4294963265) {
+        return zrt_view("UiSize").ptr as [*]u8;
+    }
+    if (code == 4294963264) {
+        return zrt_view("UiHandle").ptr as [*]u8;
+    }
+    if (code == 4294963263) {
+        return zrt_view("UiEvent").ptr as [*]u8;
+    }
+    if (code == 4294963262) {
+        return zrt_view("UiIo").ptr as [*]u8;
+    }
+    if (code == 4294963261) {
+        return zrt_view("UiX11").ptr as [*]u8;
+    }
+    if (code == 0) {
+        return zrt_view("ok").ptr as [*]u8;
+    }
+    return zrt_view("unknown error").ptr as [*]u8;
+}
+
+pub fn zrt_uncaught_error(code: u32) -> void {
+    zrt_write_view(2, zrt_view("z: uncaught error: "));
+    let name = zrt_error_name(code);
+    zrt_write_all(2, name as *mut u8, zrt_cstr_len(name));
+    zrt_write_view(2, zrt_view("\n"));
+    zrt_flush_all();
+}
+
+pub fn zrt_alloc(n: usize) -> [*]u8 {
+    var size = (n + 15) & (~15 as usize);
+    if (size == 0) {
+        size = 16;
+    }
+    let total = size + 16;
+    let base = mmap(0 as usize as [*]u8, total, 3, 34, -1, 0);
+    if ((base as isize) == -1) {
+        return 0 as usize as [*]u8;
+    }
+    let header = base as *mut usize;
+    * header = total;
+    return base + 16;
+}
+
+pub fn zrt_free(p: [*]u8, n: usize) -> void {
+    if ((p as usize) == 0) {
+        return;
+    }
+    let base = p - 16;
+    let header = base as *mut usize;
+    let total = *header;
+    let ignored = munmap(base, total);
+}
+
+pub fn zrt_realloc(p: [*]u8, old_n: usize, new_n: usize) -> [*]u8 {
+    let q = zrt_alloc(new_n);
+    if ((q as usize) == 0) {
+        return q;
+    }
+    if ((p as usize) != 0) {
+        var copy = old_n;
+        if (new_n < old_n) {
+            copy = new_n;
+        }
+        var i: usize = 0;
+        while (i < copy) {
+            *(q + i) = *(p + i);
+            i += 1;
+        }
+        zrt_free(p, old_n);
+    }
+    return q;
+}
+
+pub fn zrt_str_make(p: *mut u8, n: usize) -> ZStrView {
+    return ZStrView { ptr: p, len: n };
+}
+
+pub fn zrt_str_len(s: ZStrView) -> usize {
+    return s.len;
+}
+
+pub fn zrt_str_is_empty(s: ZStrView) -> bool {
+    return s.len == 0;
+}
+
+pub fn zrt_str_eq(a: ZStrView, b: ZStrView) -> bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    if (a.len == 0) {
+        return true;
+    }
+    if ((a.ptr as usize) == 0 or (b.ptr as usize) == 0) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (*(a.ptr + i) != *(b.ptr + i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn zrt_str_cmp(a: ZStrView, b: ZStrView) -> i32 {
+    var n = a.len;
+    if (b.len < a.len) {
+        n = b.len;
+    }
+    if (n != 0 and (a.ptr as usize) != 0 and (b.ptr as usize) != 0) {
+        var i: usize = 0;
+        while (i < n) {
+            let av = *(a.ptr + i);
+            let bv = *(b.ptr + i);
+            if (av < bv) {
+                return -1;
+            }
+            if (av > bv) {
+                return 1;
+            }
+            i += 1;
+        }
+    }
+    if (a.len == b.len) {
+        return 0;
+    }
+    if (a.len < b.len) {
+        return -1;
+    }
+    return 1;
+}
+
+pub fn zrt_str_starts_with(hay: ZStrView, prefix: ZStrView) -> bool {
+    if (prefix.len > hay.len) {
+        return false;
+    }
+    if (prefix.len == 0) {
+        return true;
+    }
+    if ((hay.ptr as usize) == 0 or (prefix.ptr as usize) == 0) {
+        return false;
+    }
+    return zrt_str_eq(zrt_str_make(hay.ptr, prefix.len), prefix);
+}
+
+pub fn zrt_str_ends_with(hay: ZStrView, suffix: ZStrView) -> bool {
+    if (suffix.len > hay.len) {
+        return false;
+    }
+    if (suffix.len == 0) {
+        return true;
+    }
+    if ((hay.ptr as usize) == 0 or (suffix.ptr as usize) == 0) {
+        return false;
+    }
+    return zrt_str_eq(zrt_str_make(hay.ptr + (hay.len - suffix.len), suffix.len), suffix);
+}
+
+pub fn zrt_str_sub(hay: ZStrView, start: usize, end: usize) -> ZStrView {
+    if (start > end or end > hay.len) {
+        zrt_panic_bounds();
+    }
+    return zrt_str_make(hay.ptr + start, end - start);
+}
+
+pub fn zrt_str_slice(hay: ZStrView, start: usize, end: usize) -> ZStrView {
+    return zrt_str_sub(hay, start, end);
+}
+
+pub fn zrt_str_from(hay: ZStrView, start: usize) -> ZStrView {
+    return zrt_str_sub(hay, start, hay.len);
+}
+
+pub fn zrt_str_at(s: ZStrView, i: usize) -> u8 {
+    if (i >= s.len or (s.ptr as usize) == 0) {
+        zrt_panic_bounds();
+    }
+    return *(s.ptr + i);
+}
+
+pub fn zrt_str_find_naive_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    let missing = (~0) as u64 as usize;
+    if (start > hlen) {
+        return missing;
+    }
+    if (nlen == 0) {
+        return start;
+    }
+    if ((hay as usize) == 0 or (needle as usize) == 0) {
+        return missing;
+    }
+    if (nlen > hlen - start) {
+        return missing;
+    }
+    let last = hlen - nlen;
+    var i = start;
+    while (i <= last) {
+        var same = true;
+        var j: usize = 0;
+        while (j < nlen) {
+            if (*(hay + i + j) != *(needle + j)) {
+                same = false;
+                break;
+            }
+            j += 1;
+        }
+        if (same) {
+            return i;
+        }
+        if (i == last) {
+            break;
+        }
+        i += 1;
+    }
+    return missing;
+}
+
+pub fn zrt_str_find_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    return zrt_str_find_naive_at(hay, hlen, needle, nlen, start);
+}
+
+pub fn zrt_str_find_naive(hay: ZStrView, needle: ZStrView) -> isize {
+    let idx = zrt_str_find_naive_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len,
+        0);
+    if (idx == ((~0) as u64 as usize)) {
+        return -1;
+    }
+    return idx as isize;
+}
+
+pub fn zrt_str_find_simd(hay: ZStrView, needle: ZStrView) -> isize {
+    return zrt_str_find_naive(hay, needle);
+}
+
+pub fn zrt_find(hay: ZStrView, needle: ZStrView) -> isize {
+    return zrt_str_find_naive(hay, needle);
+}
+
+pub fn zrt_find_from(hay: ZStrView, needle: ZStrView, start: usize) -> isize {
+    let idx = zrt_str_find_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len, start);
+    if (idx == ((~0) as u64 as usize)) {
+        return -1;
+    }
+    return idx as isize;
+}
+
+pub fn zrt_str_contains(hay: ZStrView, needle: ZStrView) -> bool {
+    return zrt_str_find_naive(hay, needle) != -1;
+}
+
+pub fn zrt_str_concat(a: ZStrView, b: ZStrView) -> ZStrView {
+    let total = a.len + b.len;
+    let out = zrt_alloc(total);
+    if ((out as usize) == 0) {
+        return zrt_str_make(out as *mut u8, 0);
+    }
+    var i: usize = 0;
+    while (i < a.len) {
+        *(out + i) = *(a.ptr + i);
+        i += 1;
+    }
+    i = 0;
+    while (i < b.len) {
+        *(out + a.len + i) = *(b.ptr + i);
+        i += 1;
+    }
+    return zrt_str_make(out as *mut u8, total);
+}
