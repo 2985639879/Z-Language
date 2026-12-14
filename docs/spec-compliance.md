@@ -17622,3 +17622,29 @@ libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql
 
 **平台层 Z 化**：核心（panic/print/alloc/str）✓ + 非核心面（alloc 计数/错误注册表/UTF-8/SIMD find）✓
 **C 运行时其它非核心面**（网络/线程/时间等）仍未 Z 化 ✗（后续切片）
+
+## 附 713：M3-342（2026-12-14）— **平台层 Z 化第三片**：C 运行时**网络/线程/时间面** Z 化（3596 行）
+
+### 一、新增（`runtime/zrt_core.z`，2124 → 3596 行）
+
+- **时间**：`zrt_now_ns`、`zrt_sleep_ns`（含 EINTR 续睡）✓
+- **线程**：`zrt_scope_enter`/`leave`/`cancel`、`zrt_check_cancelled`、`zrt_spawn`、`zrt_detach_spawn`、`zrt_thread_limit`/`count`/`id` ✓
+- **网络**：`zrt_net_connect`/`send`/`recv`/`close`/`set_timeout`、`zrt_tcp_listen`/`accept`/`listen_close`/`listen_port` ✓
+
+### 二、与 C 运行时**逐字节一致**（我复核）
+
+| 套件 | 结果 |
+|---|---|
+| time（含 SIGALRM/EINTR）| **cmp=0**（SHA256 b2f75e5f…）✅ |
+| concurrency（去除非确定 latency）| **cmp=0**（775e0845…）✅ |
+| net | **cmp=0**（49b0acfe…）✅ |
+| tcp | **cmp=0**（4f3eb764…）✅ |
+| noncore/UTF-8/find/core 回归 | 全部 **cmp=0** ✅ |
+| `z check` / `z fmt --check` | ok / rc=0 ✅ |
+
+### 三、至此（M3-342）
+
+**平台层 Z 化**：核心 + 非核心面 + 网络/线程/时间 ✓（3596 行，与 C 运行时逐字节一致 ✓）
+**默认后端 Z 化** ✓（附 711）
+**"全部完成自举"**：编译工具链 ✓ + 默认后端 ✓ + 平台层（核心/非核心/网络/线程/时间）✓
+**剩余**：C 运行时**其余边角**（如 Win32 专用面、更多 POSIX 边角）的 Z 化 ✗（后续切片）
