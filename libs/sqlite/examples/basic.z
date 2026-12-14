@@ -1,0 +1,18 @@
+import std.io;
+import sqlite;
+
+fn main() -> !void {
+    var db = try sqlite.open(":memory:");
+    defer db.close();
+
+    try db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)");
+    try db.exec("INSERT INTO notes(body) VALUES ('hello from SQLite')");
+
+    var rows = try db.query("SELECT id, body FROM notes");
+    while (try rows.next()) {
+        io.print_int(rows.columnInt(0));
+        io.print(": ");
+        io.println(rows.columnText(1));
+    }
+    return;
+}

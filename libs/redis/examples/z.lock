@@ -1,0 +1,14 @@
+{
+  "lock_version": 1,
+  "generator": "z 0.1.0",
+  "packages": [
+    {
+      "name": "redis",
+      "version": "0.1.0",
+      "source": "path+../src",
+      "sha256": "865b5f4f815cd9af9ae5ef8aa48de38499aeabc453f4ba701657f0f87f5ac082",
+      "constraint": "^0.1.0",
+      "dependencies": []
+    }
+  ]
+}

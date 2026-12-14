@@ -1,0 +1,880 @@
+#![unsafe]
+
+//! Blocking MySQL client implemented directly over std.net (no C client library).
+//! Supports protocol 10, mysql_native_password, COM_QUERY/COM_QUIT and text rows.
+
+import std.crypto;
+import std.net;
+import std.obs_rt;
+
+error MysqlError {
+    resolve
+    connect
+    io
+    protocol
+    auth
+    unsupported_auth
+    server
+    too_large
+    oom
+    closed
+}
+
+pub const MYSQL_MAX_PACKET: usize = 16777215;
+const CLIENT_LONG_PASSWORD: u32 = 1;
+const CLIENT_LONG_FLAG: u32 = 4;
+const CLIENT_CONNECT_WITH_DB: u32 = 8;
+const CLIENT_PROTOCOL_41: u32 = 512;
+const CLIENT_TRANSACTIONS: u32 = 8192;
+const CLIENT_SECURE_CONNECTION: u32 = 32768;
+const CLIENT_PLUGIN_AUTH: u32 = 524288;
+
+struct Packet {
+    data: *mut u8
+    len: usize
+    sequence: u8
+
+    fn view(self: &Packet) -> str {
+        return obs_rt.zrt_str_make(self.data, self.len);
+    }
+
+    fn deinit(self: &mut Packet) -> void {
+        if (self.len > 0) {
+            @free(self.data as [*]u8, self.len);
+        }
+        self.data = (0 as usize) as *mut u8;
+        self.len = 0;
+    }
+}
+
+struct LenEnc {
+    value: u64
+    is_null: bool
+}
+
+struct Handshake {
+    capabilities: u32
+    salt_first: str
+    salt_second: str
+    plugin: str
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if (@len(a) != @len(b)) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < @len(a)) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn read_exact(stream: &net.TcpStream, out: *mut u8, n: usize) -> MysqlError!void {
+    var offset: usize = 0;
+    while (offset < n) {
+        let got = stream.recv(out + offset, n - offset) catch |e| {
+            return error.io;
+        };
+        if (got == 0) {
+            return error.closed;
+        }
+        offset += got;
+    }
+    return;
+}
+
+fn send_all(stream: &net.TcpStream, data: *mut u8, n: usize) -> MysqlError!void {
+    var offset: usize = 0;
+    while (offset < n) {
+        let sent = stream.send(data + offset, n - offset) catch |e| {
+            return error.io;
+        };
+        if (sent == 0) {
+            return error.closed;
+        }
+        offset += sent;
+    }
+    return;
+}
+
+fn next_sequence(sequence: u8) -> u8 {
+    if (sequence == 255) {
+        return 0;
+    }
+    return sequence + 1;
+}
+
+fn read_packet(stream: &net.TcpStream, expected_sequence: u8) -> MysqlError!Packet {
+    var header: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    try read_exact(stream, (&mut header[0]) as *mut u8, 4);
+    let length = (header[0] as usize) |((header[1] as usize) << 8)| ((header[2] as usize) << 16);
+    if (header[3] != expected_sequence) {
+        return error.protocol;
+    }
+    if (length > MYSQL_MAX_PACKET) {
+        return error.too_large;
+    }
+    if (length == 0) {
+        return Packet { data: (0 as usize) as *mut u8, len: 0, sequence: header[3] };
+    }
+    let raw = @alloc(length) catch |e| {
+        return error.oom;
+    };
+    let data: *mut u8 = raw as *mut u8;
+    read_exact(stream, data, length) catch |e| {
+        @free(raw, length);
+        return e;
+    };
+    return Packet { data: data, len: length, sequence: header[3] };
+}
+
+fn send_packet(stream: &net.TcpStream, payload: *mut u8, length: usize, sequence: u8) -> MysqlError!void {
+    if (length > MYSQL_MAX_PACKET) {
+        return error.too_large;
+    }
+    let raw = @alloc(length + 4) catch |e| {
+        return error.oom;
+    };
+    let packet: *mut u8 = raw as *mut u8;
+    * (packet) = (length & 255) as u8;
+    * (packet + 1) = ((length >> 8) & 255) as u8;
+    * (packet + 2) = ((length >> 16) & 255) as u8;
+    * (packet + 3) = sequence;
+    var i: usize = 0;
+    while (i < length) {
+        *(packet + 4 + i) = *(payload + i);
+        i += 1;
+    }
+    send_all(stream, packet, length + 4) catch |e| {
+        @free(raw, length + 4);
+        return e;
+    };
+    @free(raw, length + 4);
+    return;
+}
+
+fn take(input: str, pos: *mut usize, n: usize) -> MysqlError!str {
+    if (*pos > @len(input) or n > @len(input) - *pos) {
+        return error.protocol;
+    }
+    let value = input[*pos..*pos + n];
+    * pos += n;
+    return value;
+}
+
+fn take_u16(input: str, pos: *mut usize) -> MysqlError!u16 {
+    let b = try take(input, pos, 2);
+    return (b[0] as u16) |((b[1] as u16) << 8);
+}
+
+fn take_u32(input: str, pos: *mut usize) -> MysqlError!u32 {
+    let b = try take(input, pos, 4);
+    return (b[0] as u32)| ((b[1] as u32) << 8) |((b[2] as u32) << 16)| ((b[3] as u32) << 24);
+}
+
+fn take_nul(input: str, pos: *mut usize) -> MysqlError!str {
+    let start = *pos;
+    while (*pos < @len(input)) {
+        if (input[*pos] == 0) {
+            let value = input[start..*pos];
+            * pos += 1;
+            return value;
+        }
+        * pos += 1;
+    }
+    return error.protocol;
+}
+
+fn read_lenenc(input: str, pos: *mut usize) -> MysqlError!LenEnc {
+    let first_bytes = try take(input, pos, 1);
+    let first = first_bytes[0];
+    if (first < 251) {
+        return LenEnc { value: first as u64, is_null: false };
+    }
+    if (first == 251) {
+        return LenEnc { value: 0, is_null: true };
+    }
+    if (first == 252) {
+        return LenEnc { value: (try take_u16(input, pos)) as u64, is_null: false };
+    }
+    if (first == 253) {
+        let b = try take(input, pos, 3);
+        return LenEnc {
+            value: (b[0] as u64) |((b[1] as u64) << 8)| ((b[2] as u64) << 16),
+            is_null: false,
+        };
+    }
+    if (first == 254) {
+        let b = try take(input, pos, 8);
+        var value: u64 = 0;
+        var i: usize = 0;
+        while (i < 8) {
+            value = value | ((b[i] as u64) << (i * 8) as u64);
+            i += 1;
+        }
+        return LenEnc { value: value, is_null: false };
+    }
+    return error.protocol;
+}
+
+fn read_lenenc_string(input: str, pos: *mut usize) -> MysqlError!?str {
+    let length = try read_lenenc(input, pos);
+    if (length.is_null) {
+        return null;
+    }
+    if (length.value > MYSQL_MAX_PACKET as u64) {
+        return error.too_large;
+    }
+    return try take(input, pos, length.value as usize);
+}
+
+fn parse_handshake(input: str) -> MysqlError!Handshake {
+    var pos: usize = 0;
+    let version = try take(input, &mut pos, 1);
+    if (version[0] != 10) {
+        return error.protocol;
+    }
+    let server_version = try take_nul(input, &mut pos);
+    let connection_id = try take_u32(input, &mut pos);
+    let salt_first = try take(input, &mut pos, 8);
+    let caps_low = try take_u16(input, &mut pos);
+    if (pos >= @len(input)) {
+        return error.protocol;
+    }
+    let charset = try take(input, &mut pos, 1);
+    let status = try take_u16(input, &mut pos);
+    let caps_high = try take_u16(input, &mut pos);
+    let capabilities = (caps_low as u32) |((caps_high as u32) << 16);
+    let auth_len_bytes = try take(input, &mut pos, 1);
+    let auth_len = auth_len_bytes[0];
+    let reserved = try take(input, &mut pos, 10);
+    var salt_second = "";
+    if ((capabilities & CLIENT_SECURE_CONNECTION) != 0 and pos < @len(input)) {
+        var n: usize = 13;
+        if (auth_len > 8 and ((auth_len - 8) as usize) < n) {
+            n = (auth_len - 8) as usize;
+        }
+        if (n > @len(input) - pos) {
+            n = @len(input) - pos;
+        }
+        salt_second = try take(input, &mut pos, n);
+        if (@len(salt_second) > 0 and salt_second[@len(salt_second) - 1] == 0) {
+            salt_second = salt_second[0..@len(salt_second) - 1];
+        }
+    }
+    var plugin = "";
+    if ((capabilities & CLIENT_PLUGIN_AUTH) != 0 and pos < @len(input)) {
+        let start = pos;
+        while (pos < @len(input) and input[pos] != 0) {
+            pos += 1;
+        }
+        plugin = input[start..pos];
+    }
+    return Handshake {
+        capabilities: capabilities,
+        salt_first: salt_first,
+        salt_second: salt_second,
+        plugin: plugin,
+    };
+}
+
+fn native_password(password: str, salt: str, out: *mut u8) -> MysqlError!usize {
+    if (@len(password) == 0) {
+        return 0;
+    }
+    var stage1: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var stage2: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var stage3: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto.crypto_sha1(password, (&mut stage1[0]) as *mut u8);
+    crypto.crypto_sha1(obs_rt.zrt_str_make((&mut stage1[0]) as *mut u8, 20), (&mut stage2[0]) as
+        *mut u8);
+    let total = @len(salt) + 20;
+    let raw = @alloc(total) catch| e | {
+        return error.oom;
+    };
+    let input: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(salt)) {
+        *(input + i) = salt[i];
+        i += 1;
+    }
+    i = 0;
+    while (i < 20) {
+        *(input + @len(salt) + i) = stage2[i];
+        i += 1;
+    }
+    crypto.crypto_sha1(obs_rt.zrt_str_make(input, total), (&mut stage3[0]) as *mut u8);
+    @free(raw, total);
+    i = 0;
+    while (i < 20) {
+        *(out + i) = stage1[i] ^ stage3[i];
+        i += 1;
+    }
+    return 20;
+}
+
+fn scramble(handshake: &Handshake, out: *mut u8) -> usize {
+    var p: usize = 0;
+    var i: usize = 0;
+    while (i < @len(handshake.salt_first) and p < 20) {
+        *(out + p) = handshake.salt_first[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(handshake.salt_second) and p < 20) {
+        *(out + p) = handshake.salt_second[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+fn put_str(out: *mut u8, pos: usize, value: str) -> usize {
+    var p = pos;
+    var i: usize = 0;
+    while (i < @len(value)) {
+        *(out + p) = value[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+fn parse_affected_rows(input: str) -> MysqlError!u64 {
+    if (@len(input) == 0 or input[0] != 0) {
+        return error.protocol;
+    }
+    var pos: usize = 1;
+    let affected = try read_lenenc(input, &mut pos);
+    if (affected.is_null) {
+        return error.protocol;
+    }
+    return affected.value;
+}
+
+fn send_handshake_response(stream: &net.TcpStream, handshake: &Handshake, user: str, password:
+    str, db: str) -> MysqlError!void {
+    if ((handshake.capabilities & CLIENT_PROTOCOL_41) == 0 or (handshake.capabilities &
+        CLIENT_SECURE_CONNECTION) == 0) {
+        return error.protocol;
+    }
+    var plugin = handshake.plugin;
+    if (@len(plugin) == 0) {
+        plugin = "mysql_native_password";
+    }
+    if (not str_eq(plugin, "mysql_native_password")) {
+        return error.unsupported_auth;
+    }
+    var salt_raw: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let salt_len = scramble(handshake, (&mut salt_raw[0]) as *mut u8);
+    var token: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let token_len = try native_password(password, obs_rt.zrt_str_make((&mut salt_raw[0]) as *mut u8,
+        salt_len), (&mut token[0]) as *mut u8);
+    var capabilities = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+    capabilities = capabilities & handshake.capabilities;
+    capabilities = capabilities | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION;
+    if (@len(db) > 0) {
+        if ((handshake.capabilities & CLIENT_CONNECT_WITH_DB) == 0) {
+            return error.protocol;
+        }
+        capabilities = capabilities | CLIENT_CONNECT_WITH_DB;
+    }
+    let needed = 32 + @len(user) + 1 + 1 + token_len + @len(db) + 1 + @len(plugin) + 1;
+    let raw = @alloc(needed) catch |e| {
+        return error.oom;
+    };
+    let out: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < 32) {
+        *(out + i) = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < 4) {
+        *(out + i) = ((capabilities >>(i * 8) as u32) & 255) as u8;
+        i += 1;
+    }
+    * (out + 7) = 16;
+    * (out + 8) = 45;
+    var p: usize = 32;
+    p = put_str(out, p, user);
+    * (out + p) = 0;
+    p += 1;
+    * (out + p) = token_len as u8;
+    p += 1;
+    i = 0;
+    while (i < token_len) {
+        *(out + p) = token[i];
+        p += 1;
+        i += 1;
+    }
+    if (@len(db) > 0) {
+        p = put_str(out, p, db);
+        * (out + p) = 0;
+        p += 1;
+    }
+    p = put_str(out, p, plugin);
+    * (out + p) = 0;
+    p += 1;
+    send_packet(stream, out, p, 1) catch |e| {
+        @free(raw, needed);
+        return e;
+    };
+    @free(raw, needed);
+    return;
+}
+
+fn authenticate(stream: &net.TcpStream, user: str, password: str, db: str) -> MysqlError!void {
+    var hello = try read_packet(stream, 0);
+    let parsed = parse_handshake(hello.view()) catch |e| {
+        hello.deinit();
+        return e;
+    };
+    send_handshake_response(stream, &parsed, user, password, db) catch |e| {
+        hello.deinit();
+        return e;
+    };
+    hello.deinit();
+    var response = try read_packet(stream, 2);
+    if (response.len > 0 and *(response.data) == 254 and response.len > 1) {
+        var pos: usize = 1;
+        let plugin = take_nul(response.view(), &mut pos) catch |e| {
+            response.deinit();
+            return e;
+        };
+        if (not str_eq(plugin, "mysql_native_password")) {
+            response.deinit();
+            return error.unsupported_auth;
+        }
+        let salt = response.view()[pos..];
+        var salt_len = @len(salt);
+        if (salt_len > 0 and salt[salt_len - 1] == 0) {
+            salt_len -= 1;
+        }
+        var token: [20]u8 = [20]u8{
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+        };
+        let token_len = native_password(password, salt[0..salt_len], (&mut token[0]) as *mut u8) catch |e| {
+            response.deinit();
+            return e;
+        };
+        let sequence = next_sequence(response.sequence);
+        response.deinit();
+        try send_packet(stream, (&mut token[0]) as *mut u8, token_len, sequence);
+        response = try read_packet(stream, next_sequence(sequence));
+    }
+    if (response.len == 0) {
+        response.deinit();
+        return error.protocol;
+    }
+    let kind = *(response.data);
+    response.deinit();
+    if (kind == 0) {
+        return;
+    }
+    if (kind == 255) {
+        return error.server;
+    }
+    if (kind == 1) {
+        return error.unsupported_auth;
+    }
+    return error.protocol;
+}
+
+/// Streaming text result set. A row buffer is owned until the next `next`/`close`.
+pub struct ResultSet {
+    conn: *mut Conn
+    columns: usize
+    affected: u64
+    next_sequence: u8
+    row: *mut u8
+    row_len: usize
+    done: bool
+
+    pub fn next(self: &mut ResultSet) -> MysqlError!bool {
+        if (self.done) {
+            return false;
+        }
+        if (self.row_len > 0) {
+            @free(self.row as [*]u8, self.row_len);
+            self.row = (0 as usize) as *mut u8;
+            self.row_len = 0;
+        }
+        var packet = try read_packet(&(*self.conn).stream, self.next_sequence);
+        self.next_sequence = next_sequence(packet.sequence);
+        if (packet.len > 0 and packet.len < 9 and *(packet.data) == 254) {
+            packet.deinit();
+            self.done = true;
+            return false;
+        }
+        if (packet.len > 0 and *(packet.data) == 255) {
+            packet.deinit();
+            self.done = true;
+            return error.server;
+        }
+        if (packet.len == 0) {
+            packet.deinit();
+            self.done = true;
+            return error.protocol;
+        }
+        self.row = packet.data;
+        self.row_len = packet.len;
+        return true;
+    }
+
+    /// Return a borrowed UTF-8/byte view; NULL, bad indices and malformed rows return "".
+    pub fn columnText(self: &mut ResultSet, index: usize) -> str {
+        if (self.row_len == 0 or index >= self.columns) {
+            return "";
+        }
+        var pos: usize = 0;
+        var current: usize = 0;
+        let input = obs_rt.zrt_str_make(self.row, self.row_len);
+        while (current <= index) {
+            let value = read_lenenc_string(input, &mut pos) catch |e| {
+                return "";
+            };
+            if (current == index) {
+                return value orelse {
+                    return "";
+                };
+            }
+            current += 1;
+        }
+        return "";
+    }
+
+    /// Parse a signed decimal column; NULL/invalid values return zero.
+    pub fn columnInt(self: &mut ResultSet, index: usize) -> i64 {
+        let value = self.columnText(index);
+        if (@len(value) == 0) {
+            return 0;
+        }
+        var pos: usize = 0;
+        var negative = false;
+        if (value[0] == 45) {
+            negative = true;
+            pos = 1;
+        }
+        if (pos == @len(value)) {
+            return 0;
+        }
+        var number: i64 = 0;
+        while (pos < @len(value)) {
+            let c = value[pos];
+            if (c < 48 or c > 57) {
+                return 0;
+            }
+            number = number * 10 + (c - 48) as i64;
+            pos += 1;
+        }
+        if (negative) {
+            return 0 - number;
+        }
+        return number;
+    }
+
+    pub fn columnCount(self: &ResultSet) -> usize {
+        return self.columns;
+    }
+
+    pub fn affectedRows(self: &ResultSet) -> u64 {
+        return self.affected;
+    }
+
+    /// Drain unread packets and release the current row.
+    pub fn close(self: &mut ResultSet) -> void {
+        if (self.done == false) {
+            while (true) {
+                let more = self.next() catch |e| {
+                    self.done = true;
+                    break;
+                };
+                if (more == false) {
+                    break;
+                }
+            }
+        }
+        if (self.row_len > 0) {
+            @free(self.row as [*]u8, self.row_len);
+        }
+        self.row = (0 as usize) as *mut u8;
+        self.row_len = 0;
+        self.done = true;
+        return;
+    }
+}
+
+/// One blocking MySQL connection. Do not run concurrent commands on a connection.
+pub struct Conn {
+    stream: net.TcpStream
+    closed: bool
+
+    /// Static API form; module-level `mysql_connect` is convenient in current Z.
+    pub fn connect(host: str, port: u16, user: str, password: str, db: str) -> MysqlError!Conn {
+        return mysql_connect(host, port, user, password, db);
+    }
+
+    pub fn query(self: &mut Conn, sql: str) -> MysqlError!ResultSet {
+        if (self.closed) {
+            return error.closed;
+        }
+        let length = @len(sql) + 1;
+        let raw = @alloc(length) catch |e| {
+            return error.oom;
+        };
+        let command: *mut u8 = raw as *mut u8;
+        * command = 3;
+        var i: usize = 0;
+        while (i < @len(sql)) {
+            *(command + 1 + i) = sql[i];
+            i += 1;
+        }
+        send_packet(&self.stream, command, length, 0) catch |e| {
+            @free(raw, length);
+            return e;
+        };
+        @free(raw, length);
+        var first = try read_packet(&self.stream, 1);
+        if (first.len == 0) {
+            first.deinit();
+            return error.protocol;
+        }
+        if (*(first.data) == 0) {
+            let affected = parse_affected_rows(first.view()) catch |e| {
+                first.deinit();
+                return e;
+            };
+            first.deinit();
+            return ResultSet {
+                conn: self,
+                columns: 0,
+                affected: affected,
+                next_sequence: 2,
+                row: (0 as usize) as *mut u8,
+                row_len: 0,
+                done: true,
+            };
+        }
+        if (*(first.data) == 255) {
+            first.deinit();
+            return error.server;
+        }
+        if (*(first.data) == 251) {
+            first.deinit();
+            return error.protocol;
+        }
+        var pos: usize = 0;
+        let count = read_lenenc(first.view(), &mut pos) catch |e| {
+            first.deinit();
+            return e;
+        };
+        first.deinit();
+        if (count.is_null or count.value > 65535) {
+            return error.protocol;
+        }
+        var sequence: u8 = 2;
+        var column: u64 = 0;
+        while (column < count.value) {
+            var definition = try read_packet(&self.stream, sequence);
+            sequence = next_sequence(sequence);
+            definition.deinit();
+            column += 1;
+        }
+        var eof = try read_packet(&self.stream, sequence);
+        sequence = next_sequence(sequence);
+        if (eof.len == 0 or eof.len >= 9 or *(eof.data) != 254) {
+            eof.deinit();
+            return error.protocol;
+        }
+        eof.deinit();
+        return ResultSet {
+            conn: self,
+            columns: count.value as usize,
+            affected: 0,
+            next_sequence: sequence,
+            row: (0 as usize) as *mut u8,
+            row_len: 0,
+            done: false,
+        };
+    }
+
+    /// Execute SQL, draining any rows, and return the OK packet's affected-row count.
+    pub fn exec(self: &mut Conn, sql: str) -> MysqlError!u64 {
+        var result = try self.query(sql);
+        let affected = result.affected;
+        result.close();
+        return affected;
+    }
+
+    /// Best-effort COM_QUIT followed by TCP close; idempotent.
+    pub fn close(self: &mut Conn) -> void {
+        if (self.closed) {
+            return;
+        }
+        var quit: [1]u8 = [1]u8{ 1 };
+        send_packet(&self.stream, (&mut quit[0]) as *mut u8, 1, 0) catch |e| {
+            self.stream.close();
+            self.closed = true;
+            return;
+        };
+        self.stream.close();
+        self.closed = true;
+        return;
+    }
+}
+
+/// Connect and authenticate with mysql_native_password over blocking TCP.
+pub fn mysql_connect(host: str, port: u16, user: str, password: str, db: str) -> MysqlError!Conn {
+    let stream = net.net_connect(host, port) catch |e| {
+        match e {
+            .resolve => {
+                return error.resolve;
+            },
+            .connect => {
+                return error.connect;
+            },
+            else => {
+                return error.io;
+            },
+        }
+    };
+    stream.set_timeout(5000) catch |e| {
+        stream.close();
+        return error.io;
+    };
+    authenticate(&stream, user, password, db) catch |e| {
+        stream.close();
+        return e;
+    };
+    return Conn { stream: stream, closed: false };
+}

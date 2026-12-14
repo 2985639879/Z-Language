@@ -1,0 +1,8 @@
+[package]
+name = "mysql"
+version = "0.1.0"
+edition = "z2026"
+description = "Pure Z MySQL native protocol client"
+license = "MIT"
+
+[dependencies]

@@ -17498,3 +17498,37 @@ C 后端 `codegen_c.zig` 的 `defer_stack` 已统一覆盖**块尾/return/error/
 **自动内存管理（Rust 式所有权，无 tracing GC）**：
 直接拥有值 ✓ + 嵌套字段/数组/optional some/error 成功 payload 递归析构 ✓ + 未绑定临时值 ✓ + 自举通道全对齐 ✓
 **不泄漏、不双释放、无 tracing GC** ✓ 两通道逐字节一致 ✓ 门禁与自举三阶段全绿 ✓
+
+## 附 709：M3-338（2026-12-14）— **官方 Redis / MySQL / SQLite 库**（纯 Z 实现 + 可发布结构）
+
+### 一、三个库
+
+| 库 | 实现方式 | 测试 |
+|---|---|---|
+| **Redis** | 原生 **RESP2** 协议（TCP 直连，零 C 依赖）| 协议编码/解码 **8 项通过**、`z check` ok、fmt ok |
+| **SQLite** | **FFI 绑定 libsqlite3**（薄封装 + 类型安全 API）| **真实集成 PASS**（`:memory:` 开表/插入/查询/预处理/事务/错误处理）|
+| **MySQL** | 原生 **MySQL 协议**（握手认证 + 查询 + 流式结果集，零 C 依赖）| 协议编码/解码 **8 项通过**、`z check` ok、fmt ok |
+
+### 二、仓库结构（每个库都可拉取）
+
+```
+libs/redis/    z.pkg, src/redis.z, examples/basic.z, tests/redis_test.z, README.md, LICENSE
+libs/sqlite/   z.pkg, src/sqlite.z, examples/basic.z, tests/sqlite_test.z, README.md, LICENSE
+libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql_test.z, README.md, LICENSE
+```
+
+### 三、工具链补齐：`-lfoo` 链接参数
+
+`z build -lsqlite3` 现在**透传到 zig cc**（`compiler/src/main.zig` 的 `-l` 参数解析 +
+`compiler/src/pipeline.zig` 的 `link_libs` 透传到 `ccBaseArgs`）✓ —— SQLite FFI 依赖此 ✓
+
+### 四、实测
+
+| 库 | 实测 |
+|---|---|
+| Redis | `check: ok`、协议测试 8/8 ✅ |
+| SQLite | `check: ok`、集成测试 **PASS** ✅ |
+| MySQL | `check: ok`、协议测试 8/8 ✅ |
+
+### 五、**发布到 GitHub 需要凭据**（当前环境无 token/gh/SSH ✗）
+库已就绪（可拉取结构 ✓）。推送需要 GitHub token/SSH key —— 向用户索取 ✓

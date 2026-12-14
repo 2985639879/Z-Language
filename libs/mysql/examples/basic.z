@@ -1,0 +1,28 @@
+module main;
+
+import mysql.mysql;
+import std.io;
+
+fn main() -> !void {
+    var conn = mysql.mysql_connect("127.0.0.1", 3306, "root", "secret", "test") catch |e| {
+        io.eprintln("mysql connect/authentication failed");
+        return;
+    };
+    defer conn.close();
+
+    var rows = conn.query("SELECT 42, 'z'") catch |e| {
+        io.eprintln("mysql query failed");
+        return;
+    };
+    while (try rows.next()) {
+        io.print_int(rows.columnInt(0));
+        io.print(" ");
+        io.println(rows.columnText(1));
+    }
+    rows.close();
+
+    let changed = try conn.exec("UPDATE items SET enabled = 1");
+    io.print_int(changed as i64);
+    io.newline();
+    return;
+}

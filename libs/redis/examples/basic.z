@@ -1,0 +1,40 @@
+#![unsafe]
+
+module main;
+
+import redis.redis;
+import std.io;
+import std.process;
+
+fn main() -> !void {
+    var client = redis.connect("127.0.0.1", 6379) catch |e| {
+        io.eprintln("redis connect failed (is Redis listening on 127.0.0.1:6379?)");
+        return;
+    };
+    defer client.close();
+
+    if (process.proc_env("REDIS_PASSWORD")) |password| {
+        client.auth(password) catch |e| {
+            io.eprintln("redis AUTH failed");
+            return;
+        };
+    }
+    try client.set("z-redis:basic", "hello over RESP2");
+    let value = try client.get("z-redis:basic");
+    if (value) |text| {
+        io.print("GET z-redis:basic -> ");
+        io.println(text);
+    } else {
+        io.println("key unexpectedly missing");
+    }
+    io.print("EXISTS -> ");
+    io.print_bool(try client.exists("z-redis:basic"));
+    io.newline();
+    io.print("EXPIRE -> ");
+    io.print_bool(try client.expire("z-redis:basic", 60));
+    io.newline();
+    io.print("DEL -> ");
+    io.print_int(try client.del("z-redis:basic"));
+    io.newline();
+    return;
+}

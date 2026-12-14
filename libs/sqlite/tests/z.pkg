@@ -1,0 +1,9 @@
+[package]
+name = "sqlite-tests"
+version = "0.1.0"
+edition = "z2026"
+description = "Local integration tests for the sqlite package"
+license = "MIT"
+
+[dependencies]
+sqlite = { path = ".." }

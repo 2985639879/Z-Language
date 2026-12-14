@@ -1,0 +1,431 @@
+#![unsafe]
+
+module main;
+
+import redis.redis;
+import std.obs_rt;
+import std.text;
+
+#[test]
+fn test_encode_set_and_binary() -> !void {
+    var out: [256]u8 = [256]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    let args: [3]str = [3]str{ "SET", "key", "a\r\n\x00b" };
+    let n = try redis.resp_encode(args[0..], (&mut out[0]) as *mut u8, 256);
+    let wire = obs_rt.zrt_str_make((&mut out[0]) as *mut u8, n);
+    if (not text.eql(wire, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\na\r\n\x00b\r\n")) {
+        return error.encode_failed;
+    }
+    if (try redis.resp_encoded_len(args[0..]) != n) {
+        return error.encoded_length_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_decode_scalar_values() -> !void {
+    var simple = try redis.resp_decode("+OK\r\n");
+    if (simple.kind != redis.RESP_SIMPLE or not text.eql(simple.text, "OK")) {
+        return error.simple_decode_failed;
+    }
+    simple.deinit();
+    var err = try redis.resp_decode("-ERR nope\r\n");
+    if (err.kind != redis.RESP_ERROR or not text.eql(err.text, "ERR nope")) {
+        return error.error_decode_failed;
+    }
+    err.deinit();
+    var integer = try redis.resp_decode(":-9223372036854775808\r\n");
+    if (integer.kind != redis.RESP_INTEGER or integer.integer + 1 != -9223372036854775807) {
+        return error.integer_decode_failed;
+    }
+    integer.deinit();
+    var bulk = try redis.resp_decode("$5\r\na\r\n\x00b\r\n");
+    if (bulk.kind != redis.RESP_BULK or not text.eql(bulk.text, "a\r\n\x00b")) {
+        return error.bulk_decode_failed;
+    }
+    bulk.deinit();
+    var empty = try redis.resp_decode("$0\r\n\r\n");
+    if (empty.kind != redis.RESP_BULK or @len(empty.text) != 0) {
+        return error.empty_bulk_failed;
+    }
+    empty.deinit();
+    var null_bulk = try redis.resp_decode("$-1\r\n");
+    if (null_bulk.kind != redis.RESP_NULL) {
+        return error.null_bulk_failed;
+    }
+    null_bulk.deinit();
+    return;
+}
+
+#[test]
+fn test_decode_nested_arrays() -> !void {
+    var value = try redis.resp_decode("*4\r\n:42\r\n$3\r\nfoo\r\n$-1\r\n*2\r\n+OK\r\n:7\r\n");
+    defer value.deinit();
+    if (value.kind != redis.RESP_ARRAY or value.array_len() != 4) {
+        return error.array_decode_failed;
+    }
+    let number = value.at(0);
+    let bulk = value.at(1);
+    let null_value = value.at(2);
+    let nested = value.at(3);
+    if (number.integer != 42 or not text.eql(bulk.text, "foo") or null_value.kind != redis.
+        RESP_NULL) {
+        return error.array_item_failed;
+    }
+    if (nested.kind != redis.RESP_ARRAY or nested.array_len() != 2) {
+        return error.nested_array_failed;
+    }
+    let seven = nested.at(1);
+    if (seven.integer != 7) {
+        return error.nested_array_failed;
+    }
+    if (value.at(99) != null) {
+        return error.array_bounds_failed;
+    }
+    var null_array = try redis.resp_decode("*-1\r\n");
+    defer null_array.deinit();
+    if (null_array.kind != redis.RESP_NULL) {
+        return error.null_array_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_incremental_frame_detection() -> !void {
+    let wire = "*2\r\n$3\r\nGET\r\n$5\r\na\r\nbc\r\n";
+    var i: usize = 0;
+    while (i < @len(wire)) {
+        redis.resp_frame_len(wire[0..i]) catch |e| {
+            match e {
+                .incomplete => {
+                    i += 1;
+                    continue;
+                },
+                else => {
+                    return error.frame_scan_failed;
+                },
+            }
+        };
+        return error.short_frame_accepted;
+    }
+    if (try redis.resp_frame_len(wire) != @len(wire)) {
+        return error.frame_scan_failed;
+    }
+    return;
+}
+
+#[test]
+fn test_malformed_replies_rejected() -> !void {
+    redis.resp_decode(":12x\r\n") catch |e| {
+        match e {
+            .protocol => {
+                return;
+            },
+            else => {
+                return error.malformed_test_failed;
+            },
+        }
+    };
+    return error.bad_integer_accepted;
+}
+
+#[test]
+fn test_bad_bulk_terminator_rejected() -> !void {
+    redis.resp_decode("$1\r\naXX") catch |e| {
+        match e {
+            .protocol => {
+                return;
+            },
+            else => {
+                return error.malformed_test_failed;
+            },
+        }
+    };
+    return error.bad_bulk_accepted;
+}
+
+#[test]
+fn test_trailing_data_rejected() -> !void {
+    redis.resp_decode("+OK\r\n+NO\r\n") catch |e| {
+        match e {
+            .protocol => {
+                return;
+            },
+            else => {
+                return error.malformed_test_failed;
+            },
+        }
+    };
+    return error.trailing_data_accepted;
+}
+
+#[test]
+fn test_integer_overflow_rejected() -> !void {
+    redis.resp_decode(":9223372036854775808\r\n") catch |e| {
+        match e {
+            .protocol => {
+                return;
+            },
+            else => {
+                return error.malformed_test_failed;
+            },
+        }
+    };
+    return error.integer_overflow_accepted;
+}

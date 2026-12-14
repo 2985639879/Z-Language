@@ -1,0 +1,9 @@
+[package]
+name = "redis-basic"
+version = "0.1.0"
+edition = "z2026"
+description = "z-redis basic example"
+license = "MIT"
+
+[dependencies]
+redis = { path = "../src", version = "^0.1.0" }

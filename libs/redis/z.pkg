@@ -1,0 +1,8 @@
+[package]
+name = "z-redis"
+version = "0.1.0"
+edition = "z2026"
+description = "Pure Z Redis RESP2 client over TCP"
+license = "MIT"
+
+[dependencies]

@@ -1,0 +1,125 @@
+import std.io;
+import std.text;
+import sqlite;
+
+fn require(condition: bool, message: str) -> SqliteTestError!void {
+    if (not condition) {
+        io.println(message);
+        return error.assertion_failed;
+    }
+    return;
+}
+
+error SqliteTestError {
+    assertion_failed
+}
+
+fn run() -> SqliteTestError!void {
+    var db = sqlite.open(":memory:") catch {
+        io.println("FAIL open");
+        return error.assertion_failed;
+    };
+    defer db.close();
+
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL)") catch {
+        io.println("FAIL create table");
+        return error.assertion_failed;
+    };
+
+    var insert = db.prepare("INSERT INTO users(id, name) VALUES (?1, ?2)") catch {
+        io.println("FAIL prepare insert");
+        return error.assertion_failed;
+    };
+    insert.bindInt(1, 1) catch {
+        insert.finalize();
+        return error.assertion_failed;
+    };
+    insert.bindText(2, "alice") catch {
+        insert.finalize();
+        return error.assertion_failed;
+    };
+    insert.exec() catch {
+        insert.finalize();
+        io.println("FAIL prepared insert");
+        return error.assertion_failed;
+    };
+    insert.finalize();
+    try require(db.changes() == 1, "FAIL changes");
+    try require(db.lastInsertId() == 1, "FAIL last insert id");
+
+    db.begin() catch {
+        io.println("FAIL begin commit");
+        return error.assertion_failed;
+    };
+    db.exec("INSERT INTO users(id, name) VALUES (2, 'committed')") catch {
+        io.println("FAIL committed insert");
+        return error.assertion_failed;
+    };
+    db.commit() catch {
+        io.println("FAIL commit");
+        return error.assertion_failed;
+    };
+    try require(db.changes() == 1, "FAIL committed changes");
+    db.exec("DELETE FROM users WHERE id = 2") catch {
+        io.println("FAIL cleanup committed row");
+        return error.assertion_failed;
+    };
+
+    db.begin() catch {
+        io.println("FAIL begin rollback");
+        return error.assertion_failed;
+    };
+    db.exec("INSERT INTO users(id, name) VALUES (2, 'rolled back')") catch {
+        db.rollback() catch {
+            io.println("FAIL rollback after insert error");
+        };
+        return error.assertion_failed;
+    };
+    db.rollback() catch {
+        io.println("FAIL rollback");
+        return error.assertion_failed;
+    };
+
+    var rows = db.query("SELECT id, name FROM users ORDER BY id") catch {
+        io.println("FAIL query");
+        return error.assertion_failed;
+    };
+    try require(rows.columnCount() == 2, "FAIL column count");
+    let has_row = rows.next() catch {
+        io.println("FAIL step row");
+        return error.assertion_failed;
+    };
+    try require(has_row, "FAIL missing row");
+    try require(rows.columnInt(0) == 1, "FAIL integer column");
+    try require(text.eql(rows.columnText(1), "alice"), "FAIL text column");
+    try require(rows.columnType(1) == sqlite.SQLITE_TEXT, "FAIL column type");
+    let exhausted = rows.next() catch {
+        io.println("FAIL step done");
+        return error.assertion_failed;
+    };
+    try require(not exhausted, "FAIL rollback left a row");
+
+    var rejected = false;
+    db.exec("THIS IS NOT SQL") catch {
+        rejected = true;
+    };
+    try require(rejected, "FAIL invalid SQL accepted");
+    try require(db.lastErrorCode() != sqlite.SQLITE_OK, "FAIL error code");
+    try require(@len(db.lastErrorMessage()) > 0, "FAIL error message");
+
+    io.println("ok open/exec");
+    io.println("ok prepared/bind");
+    io.println("ok query/columns");
+    io.println("ok transaction commit/rollback");
+    io.println("ok error handling");
+    return;
+}
+
+fn main() -> i32 {
+    run() catch {
+        io.println("sqlite_test: FAIL");
+        return 1;
+    };
+    io.println("sqlite_test: PASS");
+    return 0;
+}

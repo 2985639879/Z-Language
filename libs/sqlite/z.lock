@@ -1,0 +1,14 @@
+{
+  "lock_version": 1,
+  "generator": "z 0.1.0",
+  "packages": [
+    {
+      "name": "sqlite",
+      "version": "0.1.0",
+      "source": "path+..",
+      "sha256": "26a78d2eb77eb3d05a3a623d5c6c84ecb3395c0d6c729d8e7da15c376d5326de",
+      "constraint": "",
+      "dependencies": []
+    }
+  ]
+}

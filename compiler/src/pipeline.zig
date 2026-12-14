@@ -71,6 +71,8 @@ pub const BuildOptions = struct {
     /// M3-21 §7.4.2: target triple forwarded to `zig cc -target` (C + runtime
     /// object share it). Null = host behavior (x86_64-linux-musl/static).
     target: ?[]const u8 = null,
+    /// M3-338: extra link libraries forwarded to `zig cc` (e.g. `-lsqlite3`).
+    link_libs: []const []const u8 = &.{},
     /// M3-23 §17.1: record phase timings and print them to stderr.
     timing: bool = false,
     /// M3-23: with `timing`, print one JSON object instead of the table.
@@ -782,6 +784,7 @@ fn ccBaseArgs(
     link_mode: LinkMode,
     target: ?[]const u8,
     debug_info: bool,
+    link_libs: []const []const u8,
 ) !std.ArrayList([]const u8) {
     var args = std.ArrayList([]const u8).init(alloc);
     try args.append(zig);
@@ -840,6 +843,9 @@ fn ccBaseArgs(
     try args.append("-Wextra");
     try args.append("-I");
     try args.append(runtime_dir);
+    for (link_libs) |lib| {
+        try args.append(lib);
+    }
     return args;
 }
 
@@ -857,7 +863,7 @@ fn runtimeObjArgs(
     target: ?[]const u8,
     debug_info: bool,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info, &.{});
     try args.append("-c");
     // M3-76: the POSIX runtime does not build for Windows (pthread/unistd/arpa),
     // so Windows targets use the Win32 subset runtime instead.
@@ -883,8 +889,9 @@ fn ccArgs(
     ablate_checks: bool,
     target: ?[]const u8,
     debug_info: bool,
+    link_libs: []const []const u8,
 ) ![][]const u8 {
-    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info);
+    var args = try ccBaseArgs(alloc, zig, optimize, runtime_dir, link_mode, target, debug_info, link_libs);
     if (ablate_checks) {
         // §8.4.2 ablation study only; zrt.h turns generated check calls into
         // identity ops. Applied only to the generated TU (runtime object is shared).
@@ -1263,10 +1270,12 @@ fn cacheTryRestore(alloc: std.mem.Allocator, root: []const u8, key: []const u8, 
     defer alloc.free(tmp_out);
     std.fs.cwd().deleteFile(tmp_out) catch {};
     std.fs.cwd().copyFile(bin_path, std.fs.cwd(), tmp_out, .{}) catch return false;
-    if (std.fs.cwd().openFile(tmp_out, .{ .mode = .read_write })) |f| {
-        defer f.close();
-        f.chmod(0o755) catch {};
-    } else |_| {}
+    if (comptime @import("builtin").os.tag != .windows) {
+        if (std.fs.cwd().openFile(tmp_out, .{ .mode = .read_write })) |f| {
+            defer f.close();
+            f.chmod(0o755) catch {};
+        } else |_| {}
+    }
     std.fs.cwd().rename(tmp_out, out_path) catch {
         std.fs.cwd().deleteFile(tmp_out) catch {};
         return false;
@@ -1373,7 +1382,7 @@ fn buildWith(
                 return false;
             }
             const pc_start = timingNow();
-            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.target, o.debug_info), quiet);
+            const ok = try runZigCc(a, try ccArgs(a, z, o.optimize, rd, cp, obj, op, mode, o.ablate_checks, o.target, o.debug_info, o.link_libs), quiet);
             timingMark(tm, .program_cc, pc_start);
             deleteFileAny(obj);
             return ok;

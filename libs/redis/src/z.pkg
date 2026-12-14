@@ -1,0 +1,8 @@
+[package]
+name = "z-redis"
+version = "0.1.0"
+edition = "z2026"
+description = "Local build fixture for z-redis examples"
+license = "MIT"
+
+[dependencies]

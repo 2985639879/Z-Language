@@ -1,0 +1,8 @@
+[package]
+name = "sqlite"
+version = "0.1.0"
+edition = "z2026"
+description = "Type-safe thin Z bindings for the system SQLite C library"
+license = "MIT"
+
+[dependencies]

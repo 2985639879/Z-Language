@@ -1,0 +1,620 @@
+#![unsafe]
+
+//! MySQL client/server protocol primitives (protocol 10, classic text protocol).
+//! All integers on the wire are little-endian. Returned strings borrow `input`.
+
+import std.crypto;
+import std.obs_rt;
+
+error MysqlProtocolError {
+    protocol
+    truncated
+    too_large
+}
+
+pub const MYSQL_COM_QUIT: u8 = 1;
+pub const MYSQL_COM_QUERY: u8 = 3;
+pub const MYSQL_MAX_PACKET: usize = 16777215;
+
+pub const MYSQL_CLIENT_LONG_PASSWORD: u32 = 1;
+pub const MYSQL_CLIENT_LONG_FLAG: u32 = 4;
+pub const MYSQL_CLIENT_CONNECT_WITH_DB: u32 = 8;
+pub const MYSQL_CLIENT_PROTOCOL_41: u32 = 512;
+pub const MYSQL_CLIENT_TRANSACTIONS: u32 = 8192;
+pub const MYSQL_CLIENT_SECURE_CONNECTION: u32 = 32768;
+pub const MYSQL_CLIENT_MULTI_RESULTS: u32 = 131072;
+pub const MYSQL_CLIENT_PLUGIN_AUTH: u32 = 524288;
+
+pub struct PacketHeader {
+    payload_len: usize
+    sequence: u8
+}
+
+pub struct LenEnc {
+    value: u64
+    size: usize
+    is_null: bool
+}
+
+pub struct Handshake {
+    protocol_version: u8
+    server_version: str
+    connection_id: u32
+    capabilities: u32
+    charset: u8
+    status: u16
+    auth_plugin_data_len: u8
+    salt_first: str
+    salt_second: str
+    auth_plugin: str
+}
+
+pub struct OkPacket {
+    affected_rows: u64
+    last_insert_id: u64
+    status: u16
+    warnings: u16
+}
+
+pub struct ErrPacket {
+    code: u16
+    sql_state: str
+    message: str
+}
+
+pub struct ColumnDefinition {
+    catalog: str
+    schema: str
+    table: str
+    org_table: str
+    name: str
+    org_name: str
+    character_set: u16
+    column_length: u32
+    column_type: u8
+    flags: u16
+    decimals: u8
+}
+
+struct Reader {
+    input: str
+    pos: usize
+
+    fn take(self: &mut Reader, n: usize) -> MysqlProtocolError!str {
+        if (self.pos > @len(self.input) or n > @len(self.input) - self.pos) {
+            return error.truncated;
+        }
+        let out = self.input[self.pos..self.pos + n];
+        self.pos += n;
+        return out;
+    }
+
+    fn byte(self: &mut Reader) -> MysqlProtocolError!u8 {
+        let b = try self.take(1);
+        return b[0];
+    }
+
+    fn u16le(self: &mut Reader) -> MysqlProtocolError!u16 {
+        let b = try self.take(2);
+        return (b[0] as u16) |((b[1] as u16) << 8);
+    }
+
+    fn u32le(self: &mut Reader) -> MysqlProtocolError!u32 {
+        let b = try self.take(4);
+        return (b[0] as u32)| ((b[1] as u32) << 8) |((b[2] as u32) << 16)| ((b[3] as u32) << 24);
+    }
+
+    fn u64le(self: &mut Reader) -> MysqlProtocolError!u64 {
+        let b = try self.take(8);
+        var value: u64 = 0;
+        var i: usize = 0;
+        while (i < 8) {
+            value = value | ((b[i] as u64) << (i * 8) as u64);
+            i += 1;
+        }
+        return value;
+    }
+
+    fn nul(self: &mut Reader) -> MysqlProtocolError!str {
+        let start = self.pos;
+        while (self.pos < @len(self.input)) {
+            if (self.input[self.pos] == 0) {
+                let out = self.input[start..self.pos];
+                self.pos += 1;
+                return out;
+            }
+            self.pos += 1;
+        }
+        return error.truncated;
+    }
+
+    fn remaining(self: &Reader) -> usize {
+        return @len(self.input) - self.pos;
+    }
+}
+
+/// Decode the four-byte packet header: three-byte payload length + sequence id.
+pub fn mysql_parse_packet_header(header: str) -> MysqlProtocolError!PacketHeader {
+    if (@len(header) != 4) {
+        return error.truncated;
+    }
+    return PacketHeader {
+        payload_len: ((header[0] as usize) |((header[1] as usize) << 8)| ((header[2] as usize)
+            << 16)),
+        sequence: header[3],
+    };
+}
+
+/// Encode a packet header. `cap` must be at least four bytes.
+pub fn mysql_write_packet_header(out: *mut u8, cap: usize, payload_len: usize, sequence: u8) -> MysqlProtocolError!void {
+    if (payload_len > MYSQL_MAX_PACKET) {
+        return error.too_large;
+    }
+    if (cap < 4) {
+        return error.too_large;
+    }
+    * (out) = (payload_len & 255) as u8;
+    * (out + 1) = ((payload_len >> 8) & 255) as u8;
+    * (out + 2) = ((payload_len >> 16) & 255) as u8;
+    * (out + 3) = sequence;
+    return;
+}
+
+/// Decode a length-encoded integer at `pos`, advancing it on success.
+pub fn mysql_read_lenenc(input: str, pos: *mut usize) -> MysqlProtocolError!LenEnc {
+    var r = Reader { input: input, pos: *pos };
+    let first = try r.byte();
+    if (first < 251) {
+        *pos = r.pos;
+        return LenEnc { value: first as u64, size: 1, is_null: false };
+    }
+    if (first == 251) {
+        *pos = r.pos;
+        return LenEnc { value: 0, size: 1, is_null: true };
+    }
+    if (first == 252) {
+        let value = try r.u16le();
+        * pos = r.pos;
+        return LenEnc { value: value as u64, size: 3, is_null: false };
+    }
+    if (first == 253) {
+        let b = try r.take(3);
+        let value = (b[0] as u64) |((b[1] as u64) << 8)| ((b[2] as u64) << 16);
+        * pos = r.pos;
+        return LenEnc { value: value, size: 4, is_null: false };
+    }
+    if (first == 254) {
+        let value = try r.u64le();
+        * pos = r.pos;
+        return LenEnc { value: value, size: 9, is_null: false };
+    }
+    return error.protocol;
+}
+
+/// Encode a non-NULL length-encoded integer and return the new output position.
+pub fn mysql_write_lenenc(out: *mut u8, cap: usize, pos: usize, value: u64) -> MysqlProtocolError!usize {
+    var need: usize = 1;
+    if (value >= 251 and value <= 65535) {
+        need = 3;
+    } else if (value <= 16777215 and value >= 65536) {
+        need = 4;
+    } else if (value > 16777215) {
+        need = 9;
+    }
+    if (pos > cap or need > cap - pos) {
+        return error.too_large;
+    }
+    if (value < 251) {
+        *(out + pos) = value as u8;
+        return pos + 1;
+    }
+    if (value <= 65535) {
+        *(out + pos) = 252;
+        * (out + pos + 1) = (value & 255) as u8;
+        * (out + pos + 2) = ((value >> 8) & 255) as u8;
+        return pos + 3;
+    }
+    if (value <= 16777215) {
+        *(out + pos) = 253;
+        * (out + pos + 1) = (value & 255) as u8;
+        * (out + pos + 2) = ((value >> 8) & 255) as u8;
+        * (out + pos + 3) = ((value >> 16) & 255) as u8;
+        return pos + 4;
+    }
+    * (out + pos) = 254;
+    var i: usize = 0;
+    while (i < 8) {
+        *(out + pos + 1 + i) = ((value >>(i * 8) as u64) & 255) as u8;
+        i += 1;
+    }
+    return pos + 9;
+}
+
+/// Decode a length-encoded string. SQL NULL is returned as `null`.
+pub fn mysql_lenenc_string(input: str, pos: *mut usize) -> MysqlProtocolError!?str {
+    let encoded = try mysql_read_lenenc(input, pos);
+    if (encoded.is_null) {
+        return null;
+    }
+    if (encoded.value > MYSQL_MAX_PACKET as u64) {
+        return error.too_large;
+    }
+    var r = Reader { input: input, pos: *pos };
+    let out = try r.take(encoded.value as usize);
+    * pos = r.pos;
+    return out;
+}
+
+/// Parse an initial protocol-v10 handshake. Salt slices borrow `input`.
+pub fn mysql_parse_handshake(input: str) -> MysqlProtocolError!Handshake {
+    var r = Reader { input: input, pos: 0 };
+    let version = try r.byte();
+    if (version != 10) {
+        return error.protocol;
+    }
+    let server_version = try r.nul();
+    let connection_id = try r.u32le();
+    let salt_first = try r.take(8);
+    let caps_low = try r.u16le();
+    if (r.remaining() == 0) {
+        return Handshake {
+            protocol_version: version,
+            server_version: server_version,
+            connection_id: connection_id,
+            capabilities: caps_low as u32,
+            charset: 0,
+            status: 0,
+            auth_plugin_data_len: 0,
+            salt_first: salt_first,
+            salt_second: "",
+            auth_plugin: "",
+        };
+    }
+    let charset = try r.byte();
+    let status = try r.u16le();
+    let caps_high = try r.u16le();
+    let capabilities = (caps_low as u32) |((caps_high as u32) << 16);
+    let auth_len = try r.byte();
+    let reserved = try r.take(10);
+    var salt_second = "";
+    if ((capabilities & MYSQL_CLIENT_SECURE_CONNECTION) != 0 and r.remaining() > 0) {
+        var n: usize = 13;
+        if (auth_len > 8 and ((auth_len - 8) as usize) < n) {
+            n = (auth_len - 8) as usize;
+        }
+        if (n > r.remaining()) {
+            n = r.remaining();
+        }
+        salt_second = try r.take(n);
+        if (@len(salt_second) > 0 and salt_second[@len(salt_second) - 1] == 0) {
+            salt_second = salt_second[0..@len(salt_second) - 1];
+        }
+    }
+    var plugin = "";
+    if ((capabilities & MYSQL_CLIENT_PLUGIN_AUTH) != 0 and r.remaining() > 0) {
+        let start = r.pos;
+        while (r.pos < @len(r.input) and r.input[r.pos] != 0) {
+            r.pos += 1;
+        }
+        plugin = r.input[start..r.pos];
+    }
+    return Handshake {
+        protocol_version: version,
+        server_version: server_version,
+        connection_id: connection_id,
+        capabilities: capabilities,
+        charset: charset,
+        status: status,
+        auth_plugin_data_len: auth_len,
+        salt_first: salt_first,
+        salt_second: salt_second,
+        auth_plugin: plugin,
+    };
+}
+
+/// Copy the two handshake salt parts into a contiguous 20-byte scramble.
+pub fn mysql_handshake_scramble(handshake: &Handshake, out: *mut u8, cap: usize) -> usize {
+    var p: usize = 0;
+    var i: usize = 0;
+    while (i < @len(handshake.salt_first) and p < cap and p < 20) {
+        *(out + p) = handshake.salt_first[i];
+        p += 1;
+        i += 1;
+    }
+    i = 0;
+    while (i < @len(handshake.salt_second) and p < cap and p < 20) {
+        *(out + p) = handshake.salt_second[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// mysql_native_password: SHA1(password) XOR SHA1(salt + SHA1(SHA1(password))).
+/// Returns 20, or 0 for an empty password/insufficient output capacity.
+pub fn mysql_native_password(password: str, salt: str, out: *mut u8, cap: usize) -> usize {
+    if (@len(password) == 0 or cap < 20) {
+        return 0;
+    }
+    var stage1: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var stage2: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    var stage3: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    crypto.crypto_sha1(password, (&mut stage1[0]) as *mut u8);
+    crypto.crypto_sha1(obs_rt.zrt_str_make((&mut stage1[0]) as *mut u8, 20), (&mut stage2[0]) as
+        *mut u8);
+    let total = @len(salt) + 20;
+    let raw = @alloc(total) catch| e | {
+        return 0;
+    };
+    let buf: *mut u8 = raw as *mut u8;
+    var i: usize = 0;
+    while (i < @len(salt)) {
+        *(buf + i) = salt[i];
+        i += 1;
+    }
+    i = 0;
+    while (i < 20) {
+        *(buf + @len(salt) + i) = stage2[i];
+        i += 1;
+    }
+    crypto.crypto_sha1(obs_rt.zrt_str_make(buf, total), (&mut stage3[0]) as *mut u8);
+    @free(raw, total);
+    i = 0;
+    while (i < 20) {
+        *(out + i) = stage1[i] ^ stage3[i];
+        i += 1;
+    }
+    return 20;
+}
+
+/// Parse an OK packet (including its 0x00 header).
+pub fn mysql_parse_ok(input: str) -> MysqlProtocolError!OkPacket {
+    if (@len(input) == 0 or input[0] != 0) {
+        return error.protocol;
+    }
+    var pos: usize = 1;
+    let affected = try mysql_read_lenenc(input, &mut pos);
+    let insert_id = try mysql_read_lenenc(input, &mut pos);
+    if (affected.is_null or insert_id.is_null) {
+        return error.protocol;
+    }
+    var r = Reader { input: input, pos: pos };
+    var status: u16 = 0;
+    var warnings: u16 = 0;
+    if (r.remaining() >= 2) {
+        status = try r.u16le();
+    }
+    if (r.remaining() >= 2) {
+        warnings = try r.u16le();
+    }
+    return OkPacket {
+        affected_rows: affected.value,
+        last_insert_id: insert_id.value,
+        status: status,
+        warnings: warnings,
+    };
+}
+
+/// Parse an ERR packet (including its 0xff header).
+pub fn mysql_parse_err(input: str) -> MysqlProtocolError!ErrPacket {
+    var r = Reader { input: input, pos: 0 };
+    if (try r.byte() != 255) {
+        return error.protocol;
+    }
+    let code = try r.u16le();
+    var state = "";
+    let remaining = r.remaining();
+    if (remaining >= 6 and r.input[r.pos] == 35) {
+        r.pos += 1;
+        state = try r.take(5);
+    }
+    let message = r.input[r.pos..];
+    return ErrPacket { code: code, sql_state: state, message: message };
+}
+
+/// Parse one Protocol::ColumnDefinition41 packet.
+pub fn mysql_parse_column(input: str) -> MysqlProtocolError!ColumnDefinition {
+    var pos: usize = 0;
+    let catalog = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let schema = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let table = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let org_table = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let name = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let org_name = (try mysql_lenenc_string(input, &mut pos)) orelse {
+        return error.protocol;
+    };
+    let fixed = try mysql_read_lenenc(input, &mut pos);
+    if (fixed.is_null or fixed.value != 12) {
+        return error.protocol;
+    }
+    var r = Reader { input: input, pos: pos };
+    let character_set = try r.u16le();
+    let column_length = try r.u32le();
+    let column_type = try r.byte();
+    let flags = try r.u16le();
+    let decimals = try r.byte();
+    let filler = try r.take(2);
+    return ColumnDefinition {
+        catalog: catalog,
+        schema: schema,
+        table: table,
+        org_table: org_table,
+        name: name,
+        org_name: org_name,
+        character_set: character_set,
+        column_length: column_length,
+        column_type: column_type,
+        flags: flags,
+        decimals: decimals,
+    };
+}
+
+/// Return one column from a text row. SQL NULL is `null`; bad indices are errors.
+pub fn mysql_text_column(input: str, index: usize) -> MysqlProtocolError!?str {
+    var pos: usize = 0;
+    var current: usize = 0;
+    while (current <= index) {
+        if (pos >= @len(input)) {
+            return error.protocol;
+        }
+        let value = try mysql_lenenc_string(input, &mut pos);
+        if (current == index) {
+            return value;
+        }
+        current += 1;
+    }
+    return error.protocol;
+}
+
+/// Classic EOF packets have a 0xfe header and a payload shorter than nine bytes.
+pub fn mysql_is_eof(input: str) -> bool {
+    return @len(input) > 0 and @len(input) < 9 and input[0] == 254;
+}
+
+/// Build a COM_QUERY/COM_QUIT payload without the four-byte packet header.
+pub fn mysql_build_command(command: u8, sql: str, out: *mut u8, cap: usize) -> MysqlProtocolError!usize {
+    if (command != MYSQL_COM_QUERY and command != MYSQL_COM_QUIT) {
+        return error.protocol;
+    }
+    let needed = @len(sql) + 1;
+    if (cap < needed) {
+        return error.too_large;
+    }
+    * out = command;
+    var i: usize = 0;
+    while (i < @len(sql)) {
+        *(out + 1 + i) = sql[i];
+        i += 1;
+    }
+    return needed;
+}
+
+fn put_bytes(out: *mut u8, pos: usize, value: str) -> usize {
+    var p = pos;
+    var i: usize = 0;
+    while (i < @len(value)) {
+        *(out + p) = value[i];
+        p += 1;
+        i += 1;
+    }
+    return p;
+}
+
+/// Encode HandshakeResponse41 with a secure-connection one-byte auth length.
+pub fn mysql_build_handshake_response(user: str, token: str, db: str, plugin: str, capabilities:
+    u32, out: *mut u8, cap: usize) -> MysqlProtocolError!usize {
+    if (@len(token) > 255) {
+        return error.too_large;
+    }
+    var needed: usize = 32 + @len(user) + 1 + 1 + @len(token) + @len(plugin) + 1;
+    if ((capabilities & MYSQL_CLIENT_CONNECT_WITH_DB) != 0) {
+        needed += @len(db) + 1;
+    }
+    if (cap < needed) {
+        return error.too_large;
+    }
+    var i: usize = 0;
+    while (i < 4) {
+        *(out + i) = ((capabilities >>(i * 8) as u32) & 255) as u8;
+        i += 1;
+    }
+    i = 4;
+    while (i < 32) {
+        *(out + i) = 0;
+        i += 1;
+    }
+    * (out + 4) = 0;
+    * (out + 5) = 0;
+    * (out + 6) = 0;
+    * (out + 7) = 16;
+    * (out + 8) = 45;
+    var p: usize = 32;
+    p = put_bytes(out, p, user);
+    * (out + p) = 0;
+    p += 1;
+    * (out + p) = @len(token) as u8;
+    p += 1;
+    p = put_bytes(out, p, token);
+    if ((capabilities & MYSQL_CLIENT_CONNECT_WITH_DB) != 0) {
+        p = put_bytes(out, p, db);
+        * (out + p) = 0;
+        p += 1;
+    }
+    p = put_bytes(out, p, plugin);
+    * (out + p) = 0;
+    p += 1;
+    return p;
+}

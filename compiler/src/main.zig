@@ -1368,6 +1368,12 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
             } else if (std.mem.eql(u8, a, "--cc=self")) {
                 // 自举后端：不生成 C、不调用 zig cc
                 opts.cc_self = true;
+            } else if (a.len > 2 and std.mem.startsWith(u8, a, "-l")) {
+                // M3-338: `-lsqlite3` 透传到 zig cc（链接外部 C 库）。
+                var libs = std.ArrayList([]const u8).init(alloc);
+                libs.appendSlice(opts.link_libs) catch return 2;
+                libs.append(a) catch return 2;
+                opts.link_libs = libs.items;
             } else if (std.mem.eql(u8, a, "--deny-frontend")) {
                 opts.deny_frontend = true;
             } else if (std.mem.eql(u8, a, "--deny-selfcheck")) {
@@ -1715,16 +1721,22 @@ fn run(alloc: std.mem.Allocator, args: []const []const u8) !u8 {
 
     if (std.mem.eql(u8, cmd, "fmt")) {
         var check_only = false;
+        var formatter_self = false;
         var paths = std.ArrayList([]const u8).init(alloc);
         for (rest) |a| {
             if (std.mem.eql(u8, a, "--check")) {
                 check_only = true;
+            } else if (std.mem.eql(u8, a, "--formatter=self")) {
+                formatter_self = true;
             } else if (a.len > 0 and a[0] == '-') {
                 try stderr.print("z fmt: unknown option '{s}'\n", .{a});
                 return 2;
             } else {
                 try paths.append(a);
             }
+        }
+        if (formatter_self) {
+            return cmdFmtSelf(alloc, paths.items, check_only, stdout, stderr);
         }
         if (paths.items.len == 0) {
             try stderr.writeAll("z fmt: missing path\n");
@@ -1971,7 +1983,10 @@ fn lexWithSelfLexer(
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var zlex_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cli: []const u8 = "zig-out/bin/zlex";
-    if (std.posix.getenv("Z_SELF_LEXER")) |envp| {
+    // Portable env lookup: `std.posix.getenv` refuses to compile for Windows.
+    const env_lexer = std.process.getEnvVarOwned(alloc, "Z_SELF_LEXER") catch null;
+    defer if (env_lexer) |e| alloc.free(e);
+    if (env_lexer) |envp| {
         if (envp.len > 0) cli = envp;
     } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
         cli = std.fmt.bufPrint(&zlex_buf, "{s}/zlex", .{dir}) catch "zig-out/bin/zlex";
@@ -2155,7 +2170,10 @@ fn astWithSelfParser(
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var zast_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cli: []const u8 = "zig-out/bin/zast";
-    if (std.posix.getenv("Z_SELF_PARSER")) |envp| {
+    // Portable env lookup: `std.posix.getenv` refuses to compile for Windows.
+    const env_parser = std.process.getEnvVarOwned(alloc, "Z_SELF_PARSER") catch null;
+    defer if (env_parser) |e| alloc.free(e);
+    if (env_parser) |envp| {
         if (envp.len > 0) cli = envp;
     } else if (std.fs.selfExeDirPath(&dir_buf)) |dir| {
         cli = std.fmt.bufPrint(&zast_buf, "{s}/zast", .{dir}) catch "zig-out/bin/zast";
@@ -2417,6 +2435,85 @@ fn cmdFmtFile(alloc: std.mem.Allocator, path: []const u8, check_only: bool, stdo
     try file.writeAll(formatted);
     try stdout.print("reformatted: {s}\n", .{path});
     return 1;
+}
+
+/// `z fmt --formatter=self`：走 Z 写的格式化器（`selfhost/fmt.z` → `zfmt`）。
+/// 采用 oracle-only 模式（与 `--parser=self`/`--cc=self` 同族）：**Z 输出必须逐字节等于参考输出**，
+/// 否则响亮失败（绝不允许输出不同还标 ok）。这是把默认 fmt 分派切向 Z 的第一步。
+fn cmdFmtSelf(alloc: std.mem.Allocator, paths: []const []const u8, check_only: bool, stdout: anytype, stderr: anytype) !u8 {
+    const exe = std.process.getEnvVarOwned(alloc, "Z_SELF_FORMATTER") catch null;
+    const zfmt: ?[]const u8 = exe orelse blk: {
+        const cand = "zig-out/bin/zfmt";
+        if (std.fs.cwd().access(cand, .{})) |_| break :blk cand else |_| break :blk null;
+    };
+    const zpath = zfmt orelse {
+        try stderr.writeAll("z fmt --formatter=self: no zfmt binary found (set Z_SELF_FORMATTER or build: z build selfhost/fmt.z -o zig-out/bin/zfmt)\n");
+        return 2;
+    };
+    var changed: usize = 0;
+    for (paths) |p| {
+        const source = std.fs.cwd().readFileAlloc(alloc, p, 64 * 1024 * 1024) catch |e| {
+            try stderr.print("z fmt: cannot read {s}: {s}\n", .{ p, @errorName(e) });
+            return 2;
+        };
+        const reference = if (fmt.isUiPath(p))
+            fmt.formatUiSource(alloc, p, source) catch |e| {
+                try stderr.print("z fmt --formatter=self: reference failed on {s}: {s}\n", .{ p, @errorName(e) });
+                return 2;
+            }
+        else
+            fmt.formatSource(alloc, p, source) catch |e| {
+                try stderr.print("z fmt --formatter=self: reference failed on {s}: {s}\n", .{ p, @errorName(e) });
+                return 2;
+            };
+        const res = std.process.Child.run(.{
+            .allocator = alloc,
+            .argv = &.{ zpath, p },
+            .max_output_bytes = 64 * 1024 * 1024,
+        }) catch |e| {
+            try stderr.print("z fmt --formatter=self: cannot run {s}: {s}\n", .{ zpath, @errorName(e) });
+            return 2;
+        };
+        switch (res.term) {
+            .Exited => |code| {
+                if (code != 0) {
+                    try stderr.print("z fmt --formatter=self: zfmt failed on {s} (rc={d})\n", .{ p, code });
+                    if (res.stdout.len > 0) try stderr.print("zfmt stdout: {s}\n", .{res.stdout});
+                    if (res.stderr.len > 0) try stderr.print("zfmt stderr: {s}\n", .{res.stderr});
+                    return 2;
+                }
+            },
+            else => {
+                try stderr.print("z fmt --formatter=self: zfmt failed on {s}\n", .{p});
+                return 2;
+            },
+        }
+        if (!std.mem.eql(u8, reference, res.stdout)) {
+            try stderr.print("z fmt --formatter=self: Z formatter output differs from reference on {s}\n", .{p});
+            return 1;
+        }
+        if (std.mem.eql(u8, reference, source)) continue;
+        changed += 1;
+        if (check_only) {
+            try stdout.print("would reformat: {s}\n", .{p});
+        } else {
+            var file = std.fs.cwd().createFile(p, .{ .truncate = true }) catch |e| {
+                try stderr.print("z fmt --formatter=self: cannot write {s}: {s}\n", .{ p, @errorName(e) });
+                return 2;
+            };
+            defer file.close();
+            file.writeAll(reference) catch |e| {
+                try stderr.print("z fmt --formatter=self: write failed on {s}: {s}\n", .{ p, @errorName(e) });
+                return 2;
+            };
+            try stdout.print("reformatted: {s}\n", .{p});
+        }
+    }
+    if (check_only and changed > 0) {
+        try stderr.print("z fmt: {d} file(s) would be reformatted\n", .{changed});
+        return 1;
+    }
+    return 0;
 }
 
 const TestOpts = struct {

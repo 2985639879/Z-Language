@@ -1,0 +1,386 @@
+#![unsafe]
+
+module main;
+
+import mysql.protocol;
+import std.obs_rt;
+
+fn expect(condition: bool) -> !void {
+    if (condition) {
+        return;
+    }
+    return error.mysql_test_failed;
+}
+
+fn bytes_equal(actual: str, expected: [20]u8) -> bool {
+    if (@len(actual) != 20) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < 20) {
+        if (actual[i] != expected[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+#[test]
+fn test_packet_header_roundtrip() -> !void {
+    var out: [4]u8 = [4]u8{ 0, 0, 0, 0 };
+    try protocol.mysql_write_packet_header((&mut out[0]) as *mut u8, 4, 0x123456, 7);
+    try expect(out[0] == 0x56 and out[1] == 0x34 and out[2] == 0x12 and out[3] == 7);
+    let parsed = try protocol.mysql_parse_packet_header(obs_rt.zrt_str_make((&mut out[0]) as *mut u8,
+        4));
+    try expect(parsed.payload_len == 0x123456 and parsed.sequence == 7);
+    let rejected = protocol.mysql_parse_packet_header("abc") catch |e| {
+        return;
+    };
+    return error.mysql_test_expected_error;
+}
+
+#[test]
+fn test_length_encoded_integers() -> !void {
+    let values: [5]u64 = [5]u64{ 0, 250, 251, 65536, 16777216 };
+    let sizes: [5]usize = [5]usize{ 1, 1, 3, 4, 9 };
+    var i: usize = 0;
+    while (i < 5) {
+        var out: [9]u8 = [9]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        let end = try protocol.mysql_write_lenenc((&mut out[0]) as *mut u8, 9, 0, values[i]);
+        try expect(end == sizes[i]);
+        var pos: usize = 0;
+        let parsed = try protocol.mysql_read_lenenc(obs_rt.zrt_str_make((&mut out[0]) as *mut u8,
+            end), &mut pos);
+        try expect(parsed.value == values[i] and parsed.is_null == false and pos == end);
+        i += 1;
+    }
+    var null_pos: usize = 0;
+    let null_value = try protocol.mysql_read_lenenc("\xfb", &mut null_pos);
+    try expect(null_value.is_null and null_pos == 1);
+    return;
+}
+
+#[test]
+fn test_handshake_and_scramble() -> !void {
+    let raw = "\x0a8.0.36\x00\x01\x02\x03\x04\x31\x32\x33\x34\x35\x36\x37\x38\xff\xff\x2d\x02\x00\xff\xff\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x39\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x30\x00mysql_native_password\x00";
+    let parsed = try protocol.mysql_parse_handshake(raw);
+    try expect(parsed.protocol_version == 10 and parsed.connection_id == 0x04030201);
+    try expect(parsed.charset == 45 and parsed.status == 2 and parsed.auth_plugin_data_len == 21);
+    try expect((parsed.capabilities & protocol.MYSQL_CLIENT_PLUGIN_AUTH) != 0);
+    var salt: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let salt_len = protocol.mysql_handshake_scramble(&parsed, (&mut salt[0]) as *mut u8, 20);
+    try expect(salt_len == 20);
+    let expected = "12345678901234567890";
+    var i: usize = 0;
+    while (i < 20) {
+        try expect(salt[i] == expected[i]);
+        i += 1;
+    }
+    return;
+}
+
+#[test]
+fn test_native_password_vector() -> !void {
+    let expected: [20]u8 = [20]u8{
+        15,
+        139,
+        144,
+        51,
+        224,
+        137,
+        124,
+        10,
+        131,
+        56,
+        235,
+        227,
+        222,
+        169,
+        1,
+        13,
+        218,
+        71,
+        171,
+        86
+    };
+    var out: [20]u8 = [20]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = protocol.mysql_native_password("secret", "12345678901234567890", (&mut out[0]) as *mut u8,
+        20);
+    try expect(n == 20);
+    try expect(bytes_equal(obs_rt.zrt_str_make((&mut out[0]) as *mut u8, n), expected));
+    try expect(protocol.mysql_native_password("", "salt", (&mut out[0]) as *mut u8, 20) == 0);
+    return;
+}
+
+#[test]
+fn test_ok_and_err_packets() -> !void {
+    let ok = try protocol.mysql_parse_ok("\x00\x03\x04\x02\x00\x01\x00");
+    try expect(ok.affected_rows == 3 and ok.last_insert_id == 4 and ok.status == 2 and ok.
+        warnings == 1);
+    let err = try protocol.mysql_parse_err("\xff\x28\x04#42000syntax error");
+    try expect(err.code == 1064 and @len(err.sql_state) == 5 and @len(err.message) == 12);
+    try expect(err.sql_state[0] == 52 and err.message[0] == 115);
+    return;
+}
+
+#[test]
+fn test_column_definition_and_text_row() -> !void {
+    let raw = "\x03def\x02db\x01t\x01t\x02id\x02id\x0c\x21\x00\x14\x00\x00\x00\x03\x02\x00\x00\x00\x00";
+    let column = try protocol.mysql_parse_column(raw);
+    try expect(@len(column.catalog) == 3 and @len(column.schema) == 2 and @len(column.name) == 2);
+    try expect(column.character_set == 33 and column.column_length == 20 and column.column_type
+        == 3);
+    try expect(column.flags == 2 and column.decimals == 0);
+    let row = "\x02-7\x03abc\xfb";
+    let first = (try protocol.mysql_text_column(row, 0)) orelse {
+        return error.mysql_test_failed;
+    };
+    try expect(@len(first) == 2 and first[0] == 45 and first[1] == 55);
+    let second = (try protocol.mysql_text_column(row, 1)) orelse {
+        return error.mysql_test_failed;
+    };
+    try expect(@len(second) == 3 and second[0] == 97 and second[2] == 99);
+    let third = try protocol.mysql_text_column(row, 2);
+    if (third) |value| {
+        return error.mysql_test_failed;
+    }
+    let invalid = protocol.mysql_text_column(row, 3) catch |e| {
+        return;
+    };
+    return error.mysql_test_expected_error;
+}
+
+#[test]
+fn test_command_and_handshake_response_encoding() -> !void {
+    var command: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    };
+    let n = try protocol.mysql_build_command(protocol.MYSQL_COM_QUERY, "SELECT 1", (&mut command
+        [0]) as *mut u8, 32);
+    try expect(n == 9 and command[0] == 3 and command[1] == 83 and command[8] == 49);
+    try expect(protocol.mysql_is_eof("\xfe\x00\x00\x02\x00"));
+    try expect(protocol.mysql_is_eof("\xfe\x00\x00\x02\x00\x00\x00\x00\x00") == false);
+    var response: [128]u8 = [128]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    let capabilities = protocol.MYSQL_CLIENT_LONG_PASSWORD | protocol.MYSQL_CLIENT_PROTOCOL_41 | protocol.MYSQL_CLIENT_SECURE_CONNECTION | protocol.MYSQL_CLIENT_PLUGIN_AUTH | protocol.MYSQL_CLIENT_CONNECT_WITH_DB;
+    let used = try protocol.mysql_build_handshake_response("root", "token", "db",
+        "mysql_native_password", capabilities, (&mut response[0]) as *mut u8, 128);
+    try expect(used == 68 and response[7] == 16 and response[8] == 45);
+    try expect(response[32] == 114 and response[36] == 0 and response[37] == 5);
+    try expect(response[43] == 100 and response[45] == 0 and response[46] == 109);
+    return;
+}
+
+#[test]
+fn test_truncation_is_rejected() -> !void {
+    let handshake = protocol.mysql_parse_handshake("\x0a8.0\x00") catch |e| {
+        var pos: usize = 0;
+        let bad = protocol.mysql_read_lenenc("\xfc\x01", &mut pos) catch |inner| {
+            return;
+        };
+        return error.mysql_test_expected_error;
+    };
+    return error.mysql_test_expected_error;
+}
