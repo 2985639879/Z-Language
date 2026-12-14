@@ -1,0 +1,2283 @@
+#![unsafe]
+
+//! Win32 platform runtime rewritten in Z.
+//!
+//! `ZStrView` is ABI-compatible with C `zstr`.  The runtime object build
+//! renames the compiler's `z_zrt_*` symbols back to the public `zrt_*` ABI.
+//! Mutable process state uses the same const-backed writable-data technique as
+//! `zrt_core.z`; object construction moves the generated read-only section to
+//! writable data.
+
+extern fn GetProcessHeap() -> *mut u8;
+extern fn HeapAlloc(heap: *mut u8, flags: u32, bytes: usize) -> *mut u8;
+extern fn HeapReAlloc(heap: *mut u8, flags: u32, mem: *mut u8, bytes: usize) -> *mut u8;
+extern fn HeapFree(heap: *mut u8, flags: u32, mem: *mut u8) -> i32;
+extern fn GetStdHandle(which: u32) -> *mut u8;
+extern fn WriteFile(file: *mut u8, buf: *mut u8, len: u32, written: *mut u32, overlapped: *mut u8) -> i32;
+extern fn ReadFile(file: *mut u8, buf: *mut u8, len: u32, read: *mut u32, overlapped: *mut u8) -> i32;
+extern fn FlushFileBuffers(file: *mut u8) -> i32;
+extern fn ExitProcess(code: u32) -> void;
+extern fn CloseHandle(handle: *mut u8) -> i32;
+extern fn QueryPerformanceFrequency(value: *mut ZLargeInteger) -> i32;
+extern fn QueryPerformanceCounter(value: *mut ZLargeInteger) -> i32;
+extern fn Sleep(ms: u32) -> void;
+extern fn CreateFileA(name: [*]u8, access: u32, share: u32, security: *mut u8, disposition: u32,
+    flags: u32, template: *mut u8) -> *mut u8;
+extern fn GetFileAttributesExA(name: [*]u8, level: i32, data: *mut ZFileAttributeData) -> i32;
+extern fn GetFileAttributesA(name: [*]u8) -> u32;
+extern fn GetSystemTimeAsFileTime(value: *mut ZFileTime) -> void;
+extern fn getenv(name: [*]u8) -> [*]u8;
+extern fn snprintf(buf: *mut u8, cap: usize, fmt: *mut u8, value: f64) -> i32;
+extern fn __atomic_fetch_add_4(p: *mut i32, value: i32, order: i32) -> i32;
+extern fn __atomic_fetch_sub_4(p: *mut i32, value: i32, order: i32) -> i32;
+extern fn __atomic_load_4(p: *mut i32, order: i32) -> i32;
+extern fn __atomic_store_4(p: *mut i32, value: i32, order: i32) -> void;
+extern fn __atomic_exchange_4(p: *mut i32, value: i32, order: i32) -> i32;
+extern fn __atomic_compare_exchange_4(p: *mut i32, expected: *mut i32, desired: i32, weak: bool,
+    success: i32, failure: i32) -> bool;
+extern fn __atomic_fetch_add_8(p: *mut i64, value: i64, order: i32) -> i64;
+extern fn __atomic_fetch_sub_8(p: *mut i64, value: i64, order: i32) -> i64;
+extern fn __atomic_load_8(p: *mut i64, order: i32) -> i64;
+extern fn __atomic_store_8(p: *mut i64, value: i64, order: i32) -> void;
+extern fn __atomic_exchange_8(p: *mut i64, value: i64, order: i32) -> i64;
+extern fn __atomic_compare_exchange_8(p: *mut i64, expected: *mut i64, desired: i64, weak: bool,
+    success: i32, failure: i32) -> bool;
+extern fn __atomic_load_1(p: *mut bool, order: i32) -> bool;
+extern fn __atomic_store_1(p: *mut bool, value: bool, order: i32) -> void;
+extern fn __atomic_compare_exchange_1(p: *mut bool, expected: *mut bool, desired: bool, weak:
+    bool, success: i32, failure: i32) -> bool;
+
+const ZRT_ALLOC_STATE: [2]u64 = comptime {
+    [2]u64{ 0, 0 }
+};
+const ZRT_ARGS_STATE: [2]u64 = comptime {
+    [2]u64{ 0, 0 }
+};
+const ZRT_ERRORS_STATE: [2]u64 = comptime {
+    [2]u64{ 0, 0 }
+};
+const ZRT_SYNC_STATE: [1]u64 = comptime {
+    [1]u64{ 0 }
+};
+const ZRT_TLS_STATE: [2]u64 = comptime {
+    [2]u64{ 4294967295, 0 }
+};
+const ZRT_CHAN_STATE: [1]u64 = comptime {
+    [1]u64{ 0 }
+};
+const ZRT_UI_STATE: [1]u64 = comptime {
+    [1]u64{ 0 }
+};
+const ZRT_UI_CLASS: [17]u16 = comptime {
+    [17]u16{
+        90,
+        76,
+        97,
+        110,
+        103,
+        87,
+        105,
+        110,
+        100,
+        111,
+        119,
+        67,
+        108,
+        97,
+        115,
+        115,
+        0
+    }
+};
+const ZRT_UI_FONT: [9]u16 = comptime {
+    [9]u16{ 67, 111, 110, 115, 111, 108, 97, 115, 0 }
+};
+const ZRT_NET_STATE: [1]u64 = comptime {
+    [1]u64{ 0 }
+};
+const ZRT_SLOTS_STATE: [1]u64 = comptime {
+    [1]u64{ 0 }
+};
+
+pub struct ZStrView {
+    ptr: *mut u8
+    len: usize
+}
+
+pub struct ZrtErrorEntry {
+    code: u32
+    name: [*]u8
+}
+
+struct ZLargeInteger {
+    quad: i64
+}
+
+struct ZFileTime {
+    low: u32
+    high: u32
+}
+
+struct ZFileAttributeData {
+    attributes: u32
+    created: ZFileTime
+    accessed: ZFileTime
+    written: ZFileTime
+    size_high: u32
+    size_low: u32
+}
+
+fn zrt_view(s: str) -> ZStrView {
+    let p = (&s) as *mut ZStrView;
+    return *p;
+}
+
+fn zrt_cstr_len(p: [*]u8) -> usize {
+    if ((p as usize) == 0) {
+        return 0;
+    }
+    var n: usize = 0;
+    while ((*(p + n)) != 0) {
+        n += 1;
+    }
+    return n;
+}
+
+fn zrt_copy(dst: *mut u8, src: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = *(src + i);
+        i += 1;
+    }
+}
+
+fn zrt_zero(dst: *mut u8, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        *(dst + i) = 0;
+        i += 1;
+    }
+}
+
+fn zrt_heap_zero(bytes: usize) -> *mut u8 {
+    let p = HeapAlloc(GetProcessHeap(), 8, bytes);
+    return p;
+}
+
+fn zrt_load_state(p: *mut u64) -> u64 {
+    return __atomic_load_8(p as *mut i64, 0) as u64;
+}
+
+fn zrt_store_state(p: *mut u64, value: u64) -> void {
+    __atomic_store_8(p as *mut i64, value as i64, 0);
+}
+
+fn zrt_alloc_state(slot: *mut u64, bytes: usize) -> *mut u8 {
+    var p = zrt_load_state(slot) as usize as *mut u8;
+    if ((p as usize) != 0) {
+        return p;
+    }
+    p = zrt_heap_zero(bytes);
+    if ((p as usize) == 0) {
+        return p;
+    }
+    var expected: i64 = 0;
+    if (not __atomic_compare_exchange_8(slot as *mut i64, &mut expected, p as usize as i64,
+        false, 0, 0)) {
+        let ignored = HeapFree(GetProcessHeap(), 0, p);
+        return expected as usize as *mut u8;
+    }
+    return p;
+}
+
+fn zrt_write_raw(handle: *mut u8, p: *mut u8, n: usize) -> void {
+    var off: usize = 0;
+    while (off < n) {
+        var wrote: u32 = 0;
+        let remaining = n - off;
+        let chunk: u32 = if (remaining > 4294967295) {
+            4294967295
+        } else {
+            remaining as u32
+        };
+        if (WriteFile(handle, p + off, chunk, &mut wrote, 0 as usize as *mut u8) == 0) {
+            return;
+        }
+        if (wrote == 0) {
+            return;
+        }
+        off += wrote as usize;
+    }
+}
+
+fn zrt_write_all(fd: i32, p: *mut u8, n: usize) -> void {
+    if ((p as usize) == 0) {
+        return;
+    }
+    let which: u32 = if (fd == 1) {
+        4294967285
+    } else {
+        4294967284
+    };
+    let handle = GetStdHandle(which);
+    if ((handle as usize) == 0 or (handle as isize) == -1) {
+        return;
+    }
+    var off: usize = 0;
+    while (off < n) {
+        if (*(p + off) == 10) {
+            var crlf: [2]u8 = [2]u8{ 13, 10 };
+            zrt_write_raw(handle, &mut crlf[0], 2);
+            off += 1;
+            continue;
+        }
+        let start = off;
+        while (off < n and *(p + off) != 10) {
+            off += 1;
+        }
+        zrt_write_raw(handle, p + start, off - start);
+    }
+}
+
+fn zrt_write_view(fd: i32, s: ZStrView) -> void {
+    zrt_write_all(fd, s.ptr, s.len);
+}
+
+fn zrt_write_u64(fd: i32, input: u64) -> void {
+    var value = input;
+    var buf: [32]u8 = [32]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    var pos: usize = 32;
+    if (value == 0) {
+        pos -= 1;
+        buf[pos] = 48;
+    } else {
+        while (value != 0) {
+            pos -= 1;
+            buf[pos] = 48 + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    zrt_write_all(fd, (&mut buf[0]) as *mut u8 + pos, 32 - pos);
+}
+
+pub fn zrt_alloc(n: usize) -> [*]u8 {
+    let size: usize = if (n == 0) {
+        1
+    } else {
+        n
+    };
+    let p = HeapAlloc(GetProcessHeap(), 0, size);
+    if ((p as usize) != 0) {
+        let state = (&ZRT_ALLOC_STATE[0]) as *mut u64;
+        let ignored_count = __atomic_fetch_add_8(state as *mut i64, 1, 0);
+        let ignored_bytes = __atomic_fetch_add_8((state + 1) as *mut i64, size as i64, 0);
+    }
+    return p as [*]u8;
+}
+
+pub fn zrt_free(p: [*]u8, n: usize) -> void {
+    if ((p as usize) == 0) {
+        return;
+    }
+    let ignored = HeapFree(GetProcessHeap(), 0, p as *mut u8);
+}
+
+pub fn zrt_realloc(p: [*]u8, old_n: usize, new_n: usize) -> [*]u8 {
+    let size: usize = if (new_n == 0) {
+        1
+    } else {
+        new_n
+    };
+    let heap = GetProcessHeap();
+    let q: *mut u8 = if ((p as usize) == 0) {
+        HeapAlloc(heap, 0, size)
+    } else {
+        HeapReAlloc(heap, 0, p as *mut u8, size)
+    };
+    if ((q as usize) != 0) {
+        let state = (&ZRT_ALLOC_STATE[0]) as *mut u64;
+        let ignored_count = __atomic_fetch_add_8(state as *mut i64, 1, 0);
+        let ignored_bytes = __atomic_fetch_add_8((state + 1) as *mut i64, size as i64, 0);
+    }
+    return q as [*]u8;
+}
+
+pub fn zrt_alloc_count() -> u64 {
+    return zrt_load_state((&ZRT_ALLOC_STATE[0]) as *mut u64);
+}
+
+pub fn zrt_alloc_bytes() -> u64 {
+    return zrt_load_state((&ZRT_ALLOC_STATE[1]) as *mut u64);
+}
+
+pub fn zrt_alloc_reset() -> void {
+    let state = (&ZRT_ALLOC_STATE[0]) as *mut u64;
+    zrt_store_state(state, 0);
+    zrt_store_state(state + 1, 0);
+}
+
+pub fn zrt_panic(msg: ZStrView) -> void {
+    zrt_write_view(2, msg);
+    zrt_write_view(2, zrt_view("\n"));
+    ExitProcess(101);
+}
+
+pub fn zrt_panic_bounds() -> void {
+    zrt_write_view(2, zrt_view("z panic: index out of bounds\n"));
+    ExitProcess(102);
+}
+
+pub fn zrt_panic_overflow() -> void {
+    zrt_write_view(2, zrt_view("z panic: integer overflow\n"));
+    ExitProcess(103);
+}
+
+pub fn zrt_panic_arithmetic(what: [*]u8) -> void {
+    zrt_write_view(2, zrt_view("z panic: "));
+    if ((what as usize) == 0) {
+        zrt_write_view(2, zrt_view("arithmetic error"));
+    } else {
+        zrt_write_all(2, what as *mut u8, zrt_cstr_len(what));
+    }
+    zrt_write_view(2, zrt_view("\n"));
+    ExitProcess(104);
+}
+
+pub fn zrt_str_make(p: *mut u8, n: usize) -> ZStrView {
+    return ZStrView { ptr: p, len: n };
+}
+
+pub fn zrt_print(s: ZStrView) -> void {
+    zrt_write_view(1, s);
+}
+
+pub fn zrt_println(s: ZStrView) -> void {
+    zrt_write_view(1, s);
+    zrt_write_view(1, zrt_view("\n"));
+}
+
+pub fn zrt_print_i(v: i64) -> void {
+    var mag: u64 = 0;
+    if (v < 0) {
+        let shifted: i64 = -(v + 1);
+        mag = shifted as u64 + 1;
+        zrt_write_view(1, zrt_view("-"));
+    } else {
+        mag = v as u64;
+    }
+    zrt_write_u64(1, mag);
+}
+
+pub fn zrt_print_u(v: u64) -> void {
+    zrt_write_u64(1, v);
+}
+
+pub fn zrt_print_f(v: f64) -> void {
+    var buf: [64]u8 = [64]u8{
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    };
+    var fmt: [3]u8 = [3]u8{ 37, 103, 0 };
+    let n = snprintf(&mut buf[0], 64, &mut fmt[0], v);
+    if (n > 0) {
+        var len = n as usize;
+        if (len >= 64) {
+            len = 63;
+        }
+        zrt_write_all(1, &mut buf[0], len);
+    }
+}
+
+pub fn zrt_print_b(v: bool) -> void {
+    if (v) {
+        zrt_write_view(1, zrt_view("true"));
+    } else {
+        zrt_write_view(1, zrt_view("false"));
+    }
+}
+
+pub fn zrt_print_ch(v: char) -> void {
+    var buf: [1]char = [1]char{ v };
+    zrt_write_all(1, (&mut buf[0]) as *mut u8, 1);
+}
+
+pub fn zrt_eprint(s: ZStrView) -> void {
+    zrt_write_view(2, s);
+}
+
+pub fn zrt_eprintln(s: ZStrView) -> void {
+    zrt_write_view(2, s);
+    zrt_write_view(2, zrt_view("\n"));
+}
+
+pub fn zrt_flush() -> void {
+    let ignored = FlushFileBuffers(GetStdHandle(4294967285));
+}
+
+pub fn zrt_uncaught_error(code: u32) -> void {
+    zrt_write_view(2, zrt_view("z: uncaught error: code "));
+    zrt_write_u64(2, code as u64);
+    zrt_write_view(2, zrt_view("\n"));
+}
+
+pub fn zrt_exit(code: i32) -> void {
+    zrt_flush();
+    ExitProcess(code as u32);
+}
+
+pub fn zrt_set_args(argc: i32, argv: [*][*]u8) -> void {
+    let state = (&ZRT_ARGS_STATE[0]) as *mut u64;
+    zrt_store_state(state, argc as u32 as u64);
+    zrt_store_state(state + 1, argv as usize as u64);
+}
+
+pub fn zrt_argc() -> usize {
+    return zrt_load_state((&ZRT_ARGS_STATE[0]) as *mut u64) as u32 as usize;
+}
+
+pub fn zrt_arg(i: usize) -> ZStrView {
+    let state = (&ZRT_ARGS_STATE[0]) as *mut u64;
+    let argc = zrt_load_state(state) as u32 as usize;
+    let argv = zrt_load_state(state + 1) as usize as [*][*]u8;
+    if ((argv as usize) == 0 or i >= argc) {
+        return zrt_view("");
+    }
+    let arg = *(argv + i);
+    return ZStrView { ptr: arg as *mut u8, len: zrt_cstr_len(arg) };
+}
+
+pub fn zrt_register_errors(entries: [*]ZrtErrorEntry, n: usize) -> void {
+    if ((entries as usize) == 0) {
+        return;
+    }
+    let state = (&ZRT_ERRORS_STATE[0]) as *mut u64;
+    let table = zrt_alloc_state(state + 1, 8192) as [*]ZrtErrorEntry;
+    if ((table as usize) == 0) {
+        return;
+    }
+    var count = zrt_load_state(state) as usize;
+    var i: usize = 0;
+    while (i < n and count < 512) {
+        *(table + count) = *(entries + i);
+        count += 1;
+        i += 1;
+    }
+    zrt_store_state(state, count as u64);
+}
+
+pub fn zrt_error_name(code: u32) -> [*]u8 {
+    if (code == 4294901761) {
+        return zrt_view("OutOfMemory").ptr as [*]u8;
+    }
+    if (code == 4294901762) {
+        return zrt_view("cancelled").ptr as [*]u8;
+    }
+    if (code == 4294901763) {
+        return zrt_view("ThreadLimit").ptr as [*]u8;
+    }
+    if (code == 4294901764) {
+        return zrt_view("SpawnFailed").ptr as [*]u8;
+    }
+    if (code == 4294901765) {
+        return zrt_view("ChannelClosed").ptr as [*]u8;
+    }
+    if (code == 4294901766) {
+        return zrt_view("WouldBlock").ptr as [*]u8;
+    }
+    if (code == 4294901767) {
+        return zrt_view("ChannelInvalid").ptr as [*]u8;
+    }
+    let state = (&ZRT_ERRORS_STATE[0]) as *mut u64;
+    let table = zrt_load_state(state + 1) as usize as [*]ZrtErrorEntry;
+    var i: usize = 0;
+    while (i < zrt_load_state(state) as usize) {
+        if ((table + i).code == code) {
+            return (table + i).name;
+        }
+        i += 1;
+    }
+    return zrt_view("error").ptr as [*]u8;
+}
+
+fn zrt_find_naive_raw(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize) -> usize {
+    if (nlen == 0) {
+        return 0;
+    }
+    if (nlen > hlen) {
+        return (~0) as u64 as usize;
+    }
+    var i: usize = 0;
+    while (i + nlen <= hlen) {
+        var same = true;
+        var j: usize = 0;
+        while (j < nlen) {
+            if (*(hay + i + j) != *(needle + j)) {
+                same = false;
+                break;
+            }
+            j += 1;
+        }
+        if (same) {
+            return i;
+        }
+        i += 1;
+    }
+    return (~0) as u64 as usize;
+}
+
+pub fn zrt_str_find_naive_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    if (start > hlen) {
+        return (~0) as u64 as usize;
+    }
+    let found = zrt_find_naive_raw(hay + start, hlen - start, needle, nlen);
+    if (found == ((~0) as u64 as usize)) {
+        return found;
+    }
+    return found + start;
+}
+
+pub fn zrt_str_find_at(hay: [*]u8, hlen: usize, needle: [*]u8, nlen: usize, start: usize) -> usize {
+    return zrt_str_find_naive_at(hay, hlen, needle, nlen, start);
+}
+
+pub fn zrt_str_find_naive(hay: ZStrView, needle: ZStrView) -> isize {
+    let found = zrt_find_naive_raw(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len);
+    if (found == ((~0) as u64 as usize)) {
+        return -1;
+    }
+    return found as isize;
+}
+
+pub fn zrt_str_find_simd(hay: ZStrView, needle: ZStrView) -> isize {
+    return zrt_str_find_naive(hay, needle);
+}
+
+pub fn zrt_find(hay: ZStrView, needle: ZStrView) -> isize {
+    return zrt_str_find_naive(hay, needle);
+}
+
+pub fn zrt_find_from(hay: ZStrView, needle: ZStrView, start: usize) -> isize {
+    let found = zrt_str_find_naive_at(hay.ptr as [*]u8, hay.len, needle.ptr as [*]u8, needle.len,
+        start);
+    if (found == ((~0) as u64 as usize)) {
+        return -1;
+    }
+    return found as isize;
+}
+
+pub fn zrt_static_slot_get(slot: i32) -> u64 {
+    if (slot < 0 or slot >= 512) {
+        return 0;
+    }
+    let state = (&ZRT_SLOTS_STATE[0]) as *mut u64;
+    let slots = zrt_alloc_state(state, 4096) as *mut u64;
+    if ((slots as usize) == 0) {
+        return 0;
+    }
+    return *(slots + slot as usize);
+}
+
+pub fn zrt_static_slot_set(slot: i32, value: u64) -> u64 {
+    if (slot < 0 or slot >= 512) {
+        return 0;
+    }
+    let state = (&ZRT_SLOTS_STATE[0]) as *mut u64;
+    let slots = zrt_alloc_state(state, 4096) as *mut u64;
+    if ((slots as usize) == 0) {
+        return 0;
+    }
+    let p = slots + slot as usize;
+    let previous = *p;
+    * p = value;
+    return previous;
+}
+
+pub fn zrt_atomic_i32_new(value: i32) -> i32 {
+    return value;
+}
+
+pub fn zrt_atomic_i32_add(a: *mut i32, value: i32) -> i32 {
+    return __atomic_fetch_add_4(a, value, 5);
+}
+
+pub fn zrt_atomic_i32_sub(a: *mut i32, value: i32) -> i32 {
+    return __atomic_fetch_sub_4(a, value, 5);
+}
+
+pub fn zrt_atomic_i32_load(a: *mut i32) -> i32 {
+    return __atomic_load_4(a, 5);
+}
+
+pub fn zrt_atomic_i32_store(a: *mut i32, value: i32) -> void {
+    __atomic_store_4(a, value, 5);
+}
+
+pub fn zrt_atomic_i32_xchg(a: *mut i32, value: i32) -> i32 {
+    return __atomic_exchange_4(a, value, 5);
+}
+
+pub fn zrt_atomic_i32_cas(a: *mut i32, expected: i32, desired: i32) -> bool {
+    var want = expected;
+    return __atomic_compare_exchange_4(a, &mut want, desired, false, 5, 5);
+}
+
+pub fn zrt_atomic_i64_new(value: i64) -> i64 {
+    return value;
+}
+
+pub fn zrt_atomic_i64_add(a: *mut i64, value: i64) -> i64 {
+    return __atomic_fetch_add_8(a, value, 5);
+}
+
+pub fn zrt_atomic_i64_sub(a: *mut i64, value: i64) -> i64 {
+    return __atomic_fetch_sub_8(a, value, 5);
+}
+
+pub fn zrt_atomic_i64_load(a: *mut i64) -> i64 {
+    return __atomic_load_8(a, 5);
+}
+
+pub fn zrt_atomic_i64_store(a: *mut i64, value: i64) -> void {
+    __atomic_store_8(a, value, 5);
+}
+
+pub fn zrt_atomic_i64_xchg(a: *mut i64, value: i64) -> i64 {
+    return __atomic_exchange_8(a, value, 5);
+}
+
+pub fn zrt_atomic_i64_cas(a: *mut i64, expected: i64, desired: i64) -> bool {
+    var want = expected;
+    return __atomic_compare_exchange_8(a, &mut want, desired, false, 5, 5);
+}
+
+pub fn zrt_atomic_bool_new(value: bool) -> bool {
+    return value;
+}
+
+pub fn zrt_atomic_bool_add(a: *mut bool, value: bool) -> bool {
+    return __atomic_load_1(a, 5);
+}
+
+pub fn zrt_atomic_bool_load(a: *mut bool) -> bool {
+    return __atomic_load_1(a, 5);
+}
+
+pub fn zrt_atomic_bool_store(a: *mut bool, value: bool) -> void {
+    __atomic_store_1(a, value, 5);
+}
+
+pub fn zrt_atomic_bool_cas(a: *mut bool, expected: bool, desired: bool) -> bool {
+    var want = expected;
+    return __atomic_compare_exchange_1(a, &mut want, desired, false, 5, 5);
+}
+
+pub fn zrt_now_ns() -> u64 {
+    var frequency = ZLargeInteger { quad: 0 };
+    var counter = ZLargeInteger { quad: 0 };
+    let ignored_f = QueryPerformanceFrequency(&mut frequency);
+    let ignored_c = QueryPerformanceCounter(&mut counter);
+    return ((counter.quad as f64 * 1000000000.0) / frequency.quad as f64) as u64;
+}
+
+pub fn zrt_sleep_ns(ns: u64) -> void {
+    var ms = (ns / 1000000) as u32;
+    if (ms == 0 and ns > 0) {
+        ms = 1;
+    }
+    Sleep(ms);
+}
+
+fn zrt_path(path: ZStrView, out: *mut u8, cap: usize) -> bool {
+    if ((path.ptr as usize) == 0 or path.len == 0 or path.len >= cap) {
+        return false;
+    }
+    zrt_copy(out, path.ptr, path.len);
+    * (out + path.len) = 0;
+    return true;
+}
+
+pub fn zrt_file_read(path: ZStrView, buf: *mut u8, cap: usize) -> i64 {
+    var p: [4096]u8;
+    if ((buf as usize) == 0 or not zrt_path(path, &mut p[0], 4096)) {
+        return -4005;
+    }
+    let h = CreateFileA((&mut p[0]) as [*]u8, 2147483648, 3, 0 as usize as *mut u8, 3, 128, 0 as
+        usize as *mut u8);
+    if ((h as isize) == -1) {
+        return -4001;
+    }
+    var got: u32 = 0;
+    var total: i64 = 0;
+    while (total < cap as i64) {
+        if (ReadFile(h, buf + total as usize, (cap - total as usize) as u32, &mut got, 0 as
+            usize as *mut u8) == 0) {
+            let ignored_close = CloseHandle(h);
+            if (total > 0) {
+                return total;
+            }
+            return -4003;
+        }
+        if (got == 0) {
+            break;
+        }
+        total += got as i64;
+    }
+    let ignored_close = CloseHandle(h);
+    return total;
+}
+
+pub fn zrt_file_write(path: ZStrView, buf: *mut u8, len: usize) -> i64 {
+    var p: [4096]u8;
+    if (((buf as usize) == 0 and len > 0) or not zrt_path(path, &mut p[0], 4096)) {
+        return -4005;
+    }
+    let h = CreateFileA((&mut p[0]) as [*]u8, 1073741824, 0, 0 as usize as *mut u8, 2, 128, 0 as
+        usize as *mut u8);
+    if ((h as isize) == -1) {
+        return -4003;
+    }
+    var wrote: u32 = 0;
+    var total: usize = 0;
+    while (total < len) {
+        if (WriteFile(h, buf + total, (len - total) as u32, &mut wrote, 0 as usize as *mut u8)
+            == 0) {
+            let ignored_close = CloseHandle(h);
+            return -4003;
+        }
+        total += wrote as usize;
+    }
+    let ignored_close = CloseHandle(h);
+    return len as i64;
+}
+
+pub fn zrt_file_size(path: ZStrView) -> i64 {
+    var p: [4096]u8;
+    if (not zrt_path(path, &mut p[0], 4096)) {
+        return -4005;
+    }
+    var data = ZFileAttributeData {
+        attributes: 0,
+        created: ZFileTime { low: 0, high: 0 },
+        accessed: ZFileTime { low: 0, high: 0 },
+        written: ZFileTime { low: 0, high: 0 },
+        size_high: 0,
+        size_low: 0,
+    };
+    if (GetFileAttributesExA((&mut p[0]) as [*]u8, 0, &mut data) == 0) {
+        return -4001;
+    }
+    if ((data.attributes & 16) != 0) {
+        return -4003;
+    }
+    return ((data.size_high as u64 << 32) |data.size_low as u64) as i64;
+}
+
+pub fn zrt_file_exists(path: ZStrView) -> i32 {
+    var p: [4096]u8;
+    if (not zrt_path(path, &mut p[0], 4096)) {
+        return 0;
+    }
+    if (GetFileAttributesA((&mut p[0]) as [*]u8) == 4294967295) {
+        return 0;
+    }
+    return 1;
+}
+
+pub fn zrt_env(name: ZStrView) -> ZStrView {
+    var key: [512]u8;
+    if ((name.ptr as usize) == 0 or name.len == 0 or name.len >= 512) {
+        return zrt_view("");
+    }
+    zrt_copy(&mut key[0], name.ptr, name.len);
+    key[name.len] = 0;
+    let value = getenv((&mut key[0]) as [*]u8);
+    if ((value as usize) == 0) {
+        return zrt_view("");
+    }
+    return ZStrView { ptr: value as *mut u8, len: zrt_cstr_len(value) };
+}
+
+pub fn zrt_wall_clock_ns() -> u64 {
+    var ft = ZFileTime { low: 0, high: 0 };
+    GetSystemTimeAsFileTime(&mut ft);
+    let ticks = (ft.high as u64 << 32)| ft.low as u64;
+    if (ticks <= 116444736000000000) {
+        return 0;
+    }
+    return (ticks - 116444736000000000) * 100;
+}
+
+pub fn zrt_str_sub(s: ZStrView, start: usize, end: usize) -> ZStrView {
+    if ((s.ptr as usize) == 0) {
+        return zrt_view("");
+    }
+    var first = start;
+    var last = end;
+    if (first > s.len) {
+        first = s.len;
+    }
+    if (last > s.len) {
+        last = s.len;
+    }
+    if (last < first) {
+        last = first;
+    }
+    return ZStrView { ptr: s.ptr + first, len: last - first };
+}
+
+extern fn InitializeCriticalSection(cs: *mut u8) -> void;
+extern fn DeleteCriticalSection(cs: *mut u8) -> void;
+extern fn EnterCriticalSection(cs: *mut u8) -> void;
+extern fn TryEnterCriticalSection(cs: *mut u8) -> i32;
+extern fn LeaveCriticalSection(cs: *mut u8) -> void;
+extern fn InitializeConditionVariable(cond: *mut u64) -> void;
+extern fn SleepConditionVariableCS(cond: *mut u64, cs: *mut u8, ms: u32) -> i32;
+extern fn WakeConditionVariable(cond: *mut u64) -> void;
+extern fn WakeAllConditionVariable(cond: *mut u64) -> void;
+extern fn TlsAlloc() -> u32;
+extern fn TlsGetValue(slot: u32) -> *mut u8;
+extern fn TlsSetValue(slot: u32, value: *mut u8) -> i32;
+extern fn CreateThread(security: *mut u8, stack: usize, start: fn (*mut u8) -> u32, arg: *mut u8,
+    flags: u32, id: *mut u32) -> *mut u8;
+extern fn WaitForSingleObject(handle: *mut u8, ms: u32) -> u32;
+extern fn GetCurrentThreadId() -> u32;
+extern fn BCryptGenRandom(algorithm: *mut u8, output: *mut u8, len: u32, flags: u32) -> i32;
+
+struct ZWinSync {
+    mutex: [1280]u64
+    cond: [256]u64
+    mutex_used: [256]i32
+    cond_used: [256]i32
+}
+
+pub struct ZrtScope {
+    tasks: [256]ZWinTask
+    n: usize
+    cancelled: i32
+}
+
+struct ZWinTask {
+    th: *mut u8
+    callback: fn (*mut u8) -> *mut u8
+    args: *mut u8
+    args_size: usize
+}
+
+struct ZWinTramp {
+    sc: *mut ZrtScope
+    callback: fn (*mut u8) -> *mut u8
+    args: *mut u8
+}
+
+fn zrt_sync() -> *mut ZWinSync {
+    let slot = (&ZRT_SYNC_STATE[0]) as *mut u64;
+    return zrt_alloc_state(slot, @sizeOf(ZWinSync)) as *mut ZWinSync;
+}
+
+fn zrt_mutex_cs(state: *mut ZWinSync, handle: u64) -> *mut u8 {
+    return (&mut state.mutex[(handle as usize - 1) * 5]) as *mut u8;
+}
+
+pub fn zrt_mutex_new() -> u64 {
+    let state = zrt_sync();
+    if ((state as usize) == 0) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < 256) {
+        if (state.mutex_used[i] == 0) {
+            InitializeCriticalSection(zrt_mutex_cs(state, i as u64 + 1));
+            state.mutex_used[i] = 1;
+            return i as u64 + 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn zrt_mutex_init() -> u64 {
+    return zrt_mutex_new();
+}
+
+pub fn zrt_mutex_destroy(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    let state = zrt_sync();
+    let i = handle as usize - 1;
+    if (state.mutex_used[i] == 0) {
+        return;
+    }
+    DeleteCriticalSection(zrt_mutex_cs(state, handle));
+    state.mutex_used[i] = 0;
+}
+
+pub fn zrt_mutex_lock(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    EnterCriticalSection(zrt_mutex_cs(zrt_sync(), handle));
+}
+
+pub fn zrt_mutex_try_lock(handle: u64) -> bool {
+    if (handle == 0 or handle > 256) {
+        return false;
+    }
+    return TryEnterCriticalSection(zrt_mutex_cs(zrt_sync(), handle)) != 0;
+}
+
+pub fn zrt_mutex_unlock(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    LeaveCriticalSection(zrt_mutex_cs(zrt_sync(), handle));
+}
+
+pub fn zrt_condvar_new() -> u64 {
+    let state = zrt_sync();
+    if ((state as usize) == 0) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < 256) {
+        if (state.cond_used[i] == 0) {
+            InitializeConditionVariable(&mut state.cond[i]);
+            state.cond_used[i] = 1;
+            return i as u64 + 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn zrt_condvar_init() -> u64 {
+    return zrt_condvar_new();
+}
+
+pub fn zrt_condvar_destroy(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    let state = zrt_sync();
+    state.cond_used[handle as usize - 1] = 0;
+}
+
+pub fn zrt_condvar_wait(cond: u64, mutex: u64) -> void {
+    if (cond == 0 or cond > 256 or mutex == 0 or mutex > 256) {
+        return;
+    }
+    let state = zrt_sync();
+    let cs = zrt_mutex_cs(state, mutex);
+    let ignored = SleepConditionVariableCS(&mut state.cond[cond as usize - 1], cs, 4294967295);
+}
+
+pub fn zrt_condvar_signal(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    let state = zrt_sync();
+    WakeConditionVariable(&mut state.cond[handle as usize - 1]);
+}
+
+pub fn zrt_condvar_broadcast(handle: u64) -> void {
+    if (handle == 0 or handle > 256) {
+        return;
+    }
+    let state = zrt_sync();
+    WakeAllConditionVariable(&mut state.cond[handle as usize - 1]);
+}
+
+fn zrt_tls_slot() -> u32 {
+    let state = (&ZRT_TLS_STATE[0]) as *mut u32;
+    var slot = __atomic_load_4(state as *mut i32, 0) as u32;
+    if (slot == 4294967295) {
+        slot = TlsAlloc();
+        __atomic_store_4(state as *mut i32, slot as i32, 0);
+    }
+    return slot;
+}
+
+fn zrt_tls_scope() -> *mut ZrtScope {
+    let slot = zrt_tls_slot();
+    if (slot == 4294967295) {
+        return 0 as usize as *mut ZrtScope;
+    }
+    return TlsGetValue(slot) as *mut ZrtScope;
+}
+
+fn zrt_set_tls_scope(sc: *mut ZrtScope) -> void {
+    let slot = zrt_tls_slot();
+    if (slot != 4294967295) {
+        let ignored = TlsSetValue(slot, sc as *mut u8);
+    }
+}
+
+pub fn zrt_scope_enter() -> *mut ZrtScope {
+    let sc = zrt_heap_zero(@sizeOf(ZrtScope)) as *mut ZrtScope;
+    if ((sc as usize) == 0) {
+        return sc;
+    }
+    zrt_set_tls_scope(sc);
+    return sc;
+}
+
+fn zrt_win_tramp_main(p: *mut u8) -> u32 {
+    let t = p as *mut ZWinTramp;
+    zrt_set_tls_scope(t.sc);
+    let ignored = t.callback(t.args);
+    let count = (&ZRT_TLS_STATE[1]) as *mut i32;
+    let old = __atomic_fetch_sub_4(count, 1, 5);
+    let freed = HeapFree(GetProcessHeap(), 0, p);
+    return 0;
+}
+
+pub fn zrt_spawn(sc: *mut ZrtScope, callback: *mut u8, args: *mut u8, args_size: usize) -> i32 {
+    if ((sc as usize) == 0 or (callback as usize) == 0) {
+        return -65532;
+    }
+    if (sc.n >= 256) {
+        return -65533;
+    }
+    let t = HeapAlloc(GetProcessHeap(), 0, @sizeOf(ZWinTramp)) as *mut ZWinTramp;
+    if ((t as usize) == 0) {
+        return -65535;
+    }
+    t.sc = sc;
+    t.callback = callback as fn (*mut u8) -> *mut u8;
+    t.args = 0 as usize as *mut u8;
+    if ((args as usize) != 0 and args_size > 0) {
+        t.args = HeapAlloc(GetProcessHeap(), 0, args_size);
+        if ((t.args as usize) == 0) {
+            let ignored_t = HeapFree(GetProcessHeap(), 0, t as *mut u8);
+            return -65535;
+        }
+        zrt_copy(t.args, args, args_size);
+    }
+    let task_index = sc.n;
+    sc.tasks[task_index].callback = t.callback;
+    sc.tasks[task_index].args = t.args;
+    sc.tasks[task_index].args_size = args_size;
+    let th = CreateThread(0 as usize as *mut u8, 0, zrt_win_tramp_main, t as *mut u8, 0, 0 as
+        usize as *mut u32);
+    sc.tasks[task_index].th = th;
+    if ((th as usize) == 0) {
+        let ignored_args = HeapFree(GetProcessHeap(), 0, t.args);
+        let ignored_t = HeapFree(GetProcessHeap(), 0, t as *mut u8);
+        return -65532;
+    }
+    sc.n += 1;
+    let count = (&ZRT_TLS_STATE[1]) as *mut i32;
+    let old = __atomic_fetch_add_4(count, 1, 5);
+    return 0;
+}
+
+pub fn zrt_detach_spawn(callback: *mut u8, args: *mut u8, args_size: usize) -> i32 {
+    let sc = zrt_scope_enter();
+    let rc = zrt_spawn(sc, callback, args, args_size);
+    if (rc != 0) {
+        return rc;
+    }
+    let ignored_close = CloseHandle(sc.tasks[sc.n - 1].th);
+    sc.tasks[sc.n - 1].th = 0 as usize as *mut u8;
+    sc.n -= 1;
+    return 0;
+}
+
+pub fn zrt_scope_leave(sc: *mut ZrtScope) -> i32 {
+    if ((sc as usize) == 0) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < sc.n) {
+        if ((sc.tasks[i].th as usize) != 0) {
+            let ignored_wait = WaitForSingleObject(sc.tasks[i].th, 4294967295);
+            let ignored_close = CloseHandle(sc.tasks[i].th);
+            if ((sc.tasks[i].args as usize) != 0) {
+                let ignored_args = HeapFree(GetProcessHeap(), 0, sc.tasks[i].args);
+            }
+        }
+        i += 1;
+    }
+    let ignored_sc = HeapFree(GetProcessHeap(), 0, sc as *mut u8);
+    if (zrt_tls_scope() == sc) {
+        zrt_set_tls_scope(0 as usize as *mut ZrtScope);
+    }
+    return 0;
+}
+
+pub fn zrt_scope_cancel(sc: *mut ZrtScope) -> void {
+    if ((sc as usize) == 0) {
+        return;
+    }
+    let old = __atomic_exchange_4(&mut sc.cancelled, 1, 5);
+}
+
+pub fn zrt_check_cancelled() -> i32 {
+    let sc = zrt_tls_scope();
+    if ((sc as usize) == 0) {
+        return 0;
+    }
+    if (__atomic_load_4(&mut sc.cancelled, 5) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn zrt_thread_count() -> i32 {
+    return __atomic_load_4((&ZRT_TLS_STATE[1]) as *mut i32, 5);
+}
+
+pub fn zrt_thread_id() -> u64 {
+    return GetCurrentThreadId() as u64;
+}
+
+pub fn zrt_random_bytes(out: *mut u8, n: usize) -> i32 {
+    if ((out as usize) == 0) {
+        return -4008;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (BCryptGenRandom(0 as usize as *mut u8, out, n as u32, 2) != 0) {
+        return -4008;
+    }
+    return 0;
+}
+
+struct ZWinChan {
+    used: i32
+    cs: [5]u64
+    not_empty: u64
+    not_full: u64
+    buf: *mut u8
+    elem_size: usize
+    cap: usize
+    head: usize
+    len: usize
+    closed: i32
+}
+
+struct ZWinChannels {
+    items: [128]ZWinChan
+}
+
+fn zrt_channels() -> *mut ZWinChannels {
+    let slot = (&ZRT_CHAN_STATE[0]) as *mut u64;
+    return zrt_alloc_state(slot, @sizeOf(ZWinChannels)) as *mut ZWinChannels;
+}
+
+fn zrt_chan_get(handle: u64) -> *mut ZWinChan {
+    if (handle == 0 or handle > 128) {
+        return 0 as usize as *mut ZWinChan;
+    }
+    let state = zrt_channels();
+    if ((state as usize) == 0) {
+        return 0 as usize as *mut ZWinChan;
+    }
+    let c = &mut state.items[handle as usize - 1];
+    if (c.used == 0) {
+        return 0 as usize as *mut ZWinChan;
+    }
+    return c;
+}
+
+pub fn zrt_chan_new(elem_size: usize, cap: usize) -> u64 {
+    if (elem_size == 0 or cap == 0 or cap > 65536) {
+        return 0;
+    }
+    let state = zrt_channels();
+    if ((state as usize) == 0) {
+        return 0;
+    }
+    var i: usize = 0;
+    while (i < 128) {
+        if (state.items[i].used == 0) {
+            let c = &mut state.items[i];
+            zrt_zero(c as *mut u8, @sizeOf(ZWinChan));
+            c.buf = zrt_heap_zero(cap * elem_size);
+            if ((c.buf as usize) == 0) {
+                return 0;
+            }
+            InitializeCriticalSection((&mut c.cs[0]) as *mut u8);
+            InitializeConditionVariable(&mut c.not_empty);
+            InitializeConditionVariable(&mut c.not_full);
+            c.elem_size = elem_size;
+            c.cap = cap;
+            c.used = 1;
+            return i as u64 + 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn zrt_chan_free(handle: u64) -> void {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0) {
+        return;
+    }
+    DeleteCriticalSection((&mut c.cs[0]) as *mut u8);
+    let ignored = HeapFree(GetProcessHeap(), 0, c.buf);
+    zrt_zero(c as *mut u8, @sizeOf(ZWinChan));
+}
+
+pub fn zrt_chan_send(handle: u64, elem: *mut u8) -> i32 {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0 or (elem as usize) == 0) {
+        return -65529;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    while (c.len == c.cap and c.closed == 0) {
+        let ignored = SleepConditionVariableCS(&mut c.not_full, cs, 4294967295);
+    }
+    if (c.closed != 0) {
+        LeaveCriticalSection(cs);
+        return -65531;
+    }
+    let slot = (c.head + c.len) % c.cap;
+    zrt_copy(c.buf + slot * c.elem_size, elem, c.elem_size);
+    c.len += 1;
+    WakeConditionVariable(&mut c.not_empty);
+    LeaveCriticalSection(cs);
+    return 0;
+}
+
+pub fn zrt_chan_recv(handle: u64, out: *mut u8) -> i32 {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0 or (out as usize) == 0) {
+        return -65529;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    while (c.len == 0 and c.closed == 0) {
+        let ignored = SleepConditionVariableCS(&mut c.not_empty, cs, 4294967295);
+    }
+    if (c.len == 0 and c.closed != 0) {
+        LeaveCriticalSection(cs);
+        return -65531;
+    }
+    zrt_copy(out, c.buf + c.head * c.elem_size, c.elem_size);
+    c.head = (c.head + 1) % c.cap;
+    c.len -= 1;
+    WakeConditionVariable(&mut c.not_full);
+    LeaveCriticalSection(cs);
+    return 0;
+}
+
+pub fn zrt_chan_try_send(handle: u64, elem: *mut u8) -> i32 {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0 or (elem as usize) == 0) {
+        return -65529;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    if (c.closed != 0) {
+        LeaveCriticalSection(cs);
+        return -65531;
+    }
+    if (c.len == c.cap) {
+        LeaveCriticalSection(cs);
+        return -65530;
+    }
+    let slot = (c.head + c.len) % c.cap;
+    zrt_copy(c.buf + slot * c.elem_size, elem, c.elem_size);
+    c.len += 1;
+    WakeConditionVariable(&mut c.not_empty);
+    LeaveCriticalSection(cs);
+    return 0;
+}
+
+pub fn zrt_chan_try_recv(handle: u64, out: *mut u8) -> i32 {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0 or (out as usize) == 0) {
+        return -65529;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    if (c.len == 0) {
+        let rc: i32 = if (c.closed != 0) {
+            -65531
+        } else {
+            -65530
+        };
+        LeaveCriticalSection(cs);
+        return rc;
+    }
+    zrt_copy(out, c.buf + c.head * c.elem_size, c.elem_size);
+    c.head = (c.head + 1) % c.cap;
+    c.len -= 1;
+    WakeConditionVariable(&mut c.not_full);
+    LeaveCriticalSection(cs);
+    return 0;
+}
+
+pub fn zrt_chan_close(handle: u64) -> void {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0) {
+        return;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    c.closed = 1;
+    WakeAllConditionVariable(&mut c.not_empty);
+    WakeAllConditionVariable(&mut c.not_full);
+    LeaveCriticalSection(cs);
+}
+
+pub fn zrt_chan_len(handle: u64) -> usize {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0) {
+        return 0;
+    }
+    let cs = (&mut c.cs[0]) as *mut u8;
+    EnterCriticalSection(cs);
+    let n = c.len;
+    LeaveCriticalSection(cs);
+    return n;
+}
+
+pub fn zrt_chan_capacity(handle: u64) -> usize {
+    let c = zrt_chan_get(handle);
+    if ((c as usize) == 0) {
+        return 0;
+    }
+    return c.cap;
+}
+
+pub fn zrt_chan_select2(a: u64, b: u64) -> i32 {
+    let ca = zrt_chan_get(a);
+    let cb = zrt_chan_get(b);
+    if ((ca as usize) == 0 or (cb as usize) == 0) {
+        return -65529;
+    }
+    while (true) {
+        if (zrt_chan_len(a) > 0) {
+            return 1;
+        }
+        if (zrt_chan_len(b) > 0) {
+            return 2;
+        }
+        if (ca.closed != 0) {
+            return 1;
+        }
+        if (cb.closed != 0) {
+            return 2;
+        }
+        Sleep(1);
+    }
+    return -65529;
+}
+
+extern fn WSAStartup(version: u16, data: *mut u64) -> i32;
+extern fn socket(family: i32, sock_type: i32, protocol: i32) -> usize;
+extern fn connect(fd: usize, addr: *mut u8, len: i32) -> i32;
+extern fn closesocket(fd: usize) -> i32;
+extern fn send(fd: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+extern fn recv(fd: usize, buf: *mut u8, len: i32, flags: i32) -> i32;
+extern fn setsockopt(fd: usize, level: i32, option: i32, value: *mut u8, len: i32) -> i32;
+extern fn getaddrinfo(host: [*]u8, service: [*]u8, hints: *mut ZWinAddrInfo, result: *mut *mut ZWinAddrInfo) -> i32;
+extern fn freeaddrinfo(result: *mut ZWinAddrInfo) -> void;
+
+struct ZWinAddrInfo {
+    flags: i32
+    family: i32
+    sock_type: i32
+    protocol: i32
+    addr_len: usize
+    canon_name: *mut u8
+    addr: *mut u8
+    next: *mut ZWinAddrInfo
+}
+
+fn zrt_wsa_init() -> bool {
+    let state = (&ZRT_NET_STATE[0]) as *mut u64;
+    if (zrt_load_state(state) != 0) {
+        return true;
+    }
+    var data: [51]u64;
+    if (WSAStartup(514, &mut data[0]) != 0) {
+        return false;
+    }
+    zrt_store_state(state, 1);
+    return true;
+}
+
+fn zrt_net_service(port: u16, out: *mut u8) -> void {
+    var digits: [5]u8 = [5]u8{ 0, 0, 0, 0, 0 };
+    var value = port;
+    var count: usize = 0;
+    while (true) {
+        digits[count] = 48 + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if (value == 0) {
+            break;
+        }
+    }
+    var i: usize = 0;
+    while (i < count) {
+        *(out + i) = digits[count - i - 1];
+        i += 1;
+    }
+    * (out + count) = 0;
+}
+
+pub fn zrt_net_connect(host: ZStrView, port: u16) -> i64 {
+    if (not zrt_wsa_init()) {
+        return -4008;
+    }
+    if ((host.ptr as usize) == 0 or host.len == 0 or host.len >= 512) {
+        return -4009;
+    }
+    var h: [512]u8;
+    zrt_copy(&mut h[0], host.ptr, host.len);
+    h[host.len] = 0;
+    var service: [16]u8;
+    zrt_net_service(port, &mut service[0]);
+    var hints = ZWinAddrInfo {
+        flags: 0,
+        family: 0,
+        sock_type: 1,
+        protocol: 6,
+        addr_len: 0,
+        canon_name: 0 as usize as *mut u8,
+        addr: 0 as usize as *mut u8,
+        next: 0 as usize as *mut ZWinAddrInfo,
+    };
+    var result = 0 as usize as *mut ZWinAddrInfo;
+    if (getaddrinfo((&mut h[0]) as [*]u8, (&mut service[0]) as [*]u8, &mut hints, &mut result)
+        != 0) {
+        return -4006;
+    }
+    var fd = (~0) as u64 as usize;
+    var ai = result;
+    while ((ai as usize) != 0) {
+        fd = socket(ai.family, ai.sock_type, ai.protocol);
+        if (fd == ((~0) as u64 as usize)) {
+            ai = ai.next;
+            continue;
+        }
+        if (connect(fd, ai.addr, ai.addr_len as i32) == 0) {
+            break;
+        }
+        let ignored = closesocket(fd);
+        fd = (~0) as u64 as usize;
+        ai = ai.next;
+    }
+    freeaddrinfo(result);
+    if (fd == ((~0) as u64 as usize)) {
+        return -4007;
+    }
+    return fd as i64;
+}
+
+pub fn zrt_net_send(fd: i64, buf: *mut u8, len: usize) -> i64 {
+    if (fd <= 0 or (buf as usize) == 0) {
+        return -4009;
+    }
+    var sent: usize = 0;
+    while (sent < len) {
+        let n = send(fd as usize, buf + sent, (len - sent) as i32, 0);
+        if (n <= 0) {
+            return -4008;
+        }
+        sent += n as usize;
+    }
+    return sent as i64;
+}
+
+pub fn zrt_net_recv(fd: i64, buf: *mut u8, cap: usize) -> i64 {
+    if (fd <= 0 or (buf as usize) == 0) {
+        return -4009;
+    }
+    if (cap == 0) {
+        return 0;
+    }
+    let n = recv(fd as usize, buf, cap as i32, 0);
+    if (n < 0) {
+        return -4008;
+    }
+    return n as i64;
+}
+
+pub fn zrt_net_close(fd: i64) -> i32 {
+    if (fd <= 0) {
+        return -4009;
+    }
+    if (closesocket(fd as usize) != 0) {
+        return -4008;
+    }
+    return 0;
+}
+
+pub fn zrt_net_set_timeout(fd: i64, ms: i32) -> i32 {
+    if (fd <= 0) {
+        return -4009;
+    }
+    var timeout: u32 = if (ms > 0) {
+        ms as u32
+    } else {
+        0
+    };
+    let value = (&mut timeout) as *mut u8;
+    if (setsockopt(fd as usize, 65535, 4102, value, 4) != 0) {
+        return -4008;
+    }
+    if (setsockopt(fd as usize, 65535, 4101, value, 4) != 0) {
+        return -4008;
+    }
+    return 0;
+}
+
+extern fn MultiByteToWideChar(codepage: u32, flags: u32, input: [*]u8, input_len: i32, output: [
+    *]u16, output_cap: i32) -> i32;
+extern fn RegisterClassW(wc: *mut ZWndClass) -> u16;
+extern fn GetModuleHandleA(name: [*]u8) -> *mut u8;
+extern fn LoadCursorA(instance: *mut u8, name: [*]u8) -> *mut u8;
+extern fn GetStockObject(object: i32) -> *mut u8;
+extern fn CreateWindowExW(ex_style: u32, class_name: [*]u16, title: [*]u16, style: u32, x: i32,
+    y: i32, w: i32, h: i32, parent: *mut u8, menu: *mut u8, instance: *mut u8, param: *mut u8) -> *mut u8;
+extern fn GetDC(window: *mut u8) -> *mut u8;
+extern fn CreateCompatibleDC(dc: *mut u8) -> *mut u8;
+extern fn CreateDIBSection(dc: *mut u8, info: *mut ZBitmapInfo, usage: u32, bits: *mut *mut u8,
+    section: *mut u8, offset: u32) -> *mut u8;
+extern fn ReleaseDC(window: *mut u8, dc: *mut u8) -> i32;
+extern fn SelectObject(dc: *mut u8, object: *mut u8) -> *mut u8;
+extern fn ShowWindow(window: *mut u8, command: i32) -> i32;
+extern fn UpdateWindow(window: *mut u8) -> i32;
+extern fn DestroyWindow(window: *mut u8) -> i32;
+extern fn DeleteDC(dc: *mut u8) -> i32;
+extern fn DeleteObject(object: *mut u8) -> i32;
+extern fn BeginPaint(window: *mut u8, paint: *mut ZPaintStruct) -> *mut u8;
+extern fn EndPaint(window: *mut u8, paint: *mut ZPaintStruct) -> i32;
+extern fn StretchDIBits(dc: *mut u8, x_dst: i32, y_dst: i32, w_dst: i32, h_dst: i32, x_src: i32,
+    y_src: i32, w_src: i32, h_src: i32, bits: *mut u8, info: *mut ZBitmapInfo, usage: u32, operation
+    : u32) -> i32;
+extern fn DefWindowProcW(window: *mut u8, message: u32, wparam: usize, lparam: isize) -> isize;
+extern fn CreateFontW(height: i32, width: i32, escapement: i32, orientation: i32, weight: i32,
+    italic: u32, underline: u32, strikeout: u32, charset: u32, output_precision: u32, clip_precision
+    : u32, quality: u32, pitch_family: u32, face: [*]u16) -> *mut u8;
+extern fn SetBkMode(dc: *mut u8, mode: i32) -> i32;
+extern fn SetTextColor(dc: *mut u8, color: u32) -> u32;
+extern fn TextOutW(dc: *mut u8, x: i32, y: i32, text: [*]u16, len: i32) -> i32;
+extern fn GetTextExtentPoint32W(dc: *mut u8, text: [*]u16, len: i32, size: *mut ZWinSize) -> i32;
+extern fn InvalidateRect(window: *mut u8, rect: *mut u8, erase: i32) -> i32;
+extern fn PeekMessageA(message: *mut ZWinMsg, window: *mut u8, min: u32, max: u32, remove: u32) -> i32;
+extern fn TranslateMessage(message: *mut ZWinMsg) -> i32;
+extern fn DispatchMessageW(message: *mut ZWinMsg) -> isize;
+
+pub struct ZrtUiEvent {
+    kind: i32
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+}
+
+struct ZWinUi {
+    used: i32
+    hwnd: *mut u8
+    memdc: *mut u8
+    bmp: *mut u8
+    bits: *mut u8
+    w: i32
+    h: i32
+    frames: u64
+    evq: [64]ZrtUiEvent
+    ev_head: i32
+    ev_tail: i32
+    inject_close: i32
+    key_queue: [64]i32
+    key_head: i32
+    key_tail: i32
+    char_queue: [64]i32
+    char_head: i32
+    char_tail: i32
+    mouse_queue: [64]i32
+    mouse_head: i32
+    mouse_tail: i32
+}
+
+struct ZWinUiState {
+    items: [8]ZWinUi
+    err: i32
+    class_registered: i32
+}
+
+struct ZWndClass {
+    style: u32
+    wndproc: fn (*mut u8, u32, usize, isize) -> isize
+    cls_extra: i32
+    wnd_extra: i32
+    instance: *mut u8
+    icon: *mut u8
+    cursor: *mut u8
+    background: *mut u8
+    menu_name: [*]u16
+    class_name: [*]u16
+}
+
+struct ZPaintStruct {
+    dc: *mut u8
+    erase: i32
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+    restore: i32
+    inc_update: i32
+    reserved: [32]u8
+}
+
+struct ZBitmapInfoHeader {
+    size: u32
+    width: i32
+    height: i32
+    planes: u16
+    bit_count: u16
+    compression: u32
+    size_image: u32
+    x_pels: i32
+    y_pels: i32
+    used: u32
+    important: u32
+}
+
+struct ZBitmapInfo {
+    header: ZBitmapInfoHeader
+    colors: [1]u32
+}
+
+struct ZWinSize {
+    cx: i32
+    cy: i32
+}
+
+struct ZWinMsg {
+    hwnd: *mut u8
+    message: u32
+    wparam: usize
+    lparam: isize
+    time: u32
+    x: i32
+    y: i32
+}
+
+fn zrt_ui_state() -> *mut ZWinUiState {
+    let slot = (&ZRT_UI_STATE[0]) as *mut u64;
+    return zrt_alloc_state(slot, @sizeOf(ZWinUiState)) as *mut ZWinUiState;
+}
+
+fn zrt_ui_set_error(code: i32) -> void {
+    let state = zrt_ui_state();
+    if ((state as usize) != 0) {
+        state.err = code;
+    }
+}
+
+fn zrt_ui_get(handle: u64) -> *mut ZWinUi {
+    if (handle == 0 or handle > 8) {
+        return 0 as usize as *mut ZWinUi;
+    }
+    let state = zrt_ui_state();
+    if ((state as usize) == 0) {
+        return 0 as usize as *mut ZWinUi;
+    }
+    let u = &mut state.items[handle as usize - 1];
+    if (u.used == 0) {
+        return 0 as usize as *mut ZWinUi;
+    }
+    return u;
+}
+
+fn zrt_ui_from_hwnd(hwnd: *mut u8) -> *mut ZWinUi {
+    let state = zrt_ui_state();
+    if ((state as usize) == 0) {
+        return 0 as usize as *mut ZWinUi;
+    }
+    var i: usize = 0;
+    while (i < 8) {
+        if (state.items[i].used != 0 and state.items[i].hwnd == hwnd) {
+            return &mut state.items[i];
+        }
+        i += 1;
+    }
+    return 0 as usize as *mut ZWinUi;
+}
+
+fn zrt_ui_push(u: *mut ZWinUi, kind: i32, a: i32, b: i32, c: i32, d: i32) -> void {
+    let next = (u.ev_tail + 1) % 64;
+    if (next == u.ev_head) {
+        return;
+    }
+    u.evq[u.ev_tail as usize] = ZrtUiEvent { kind: kind, a: a, b: b, c: c, d: d };
+    u.ev_tail = next;
+}
+
+fn zrt_bitmap_info(w: i32, h: i32) -> ZBitmapInfo {
+    return ZBitmapInfo {
+        header: ZBitmapInfoHeader {
+            size: 40,
+            width: w,
+            height: -h,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_pels: 0,
+            y_pels: 0,
+            used: 0,
+            important: 0,
+        },
+        colors: [1]u32{ 0 },
+    };
+}
+
+fn zrt_ui_blit(u: *mut ZWinUi) -> void {
+    if (u.used == 0 or (u.hwnd as usize) == 0 or (u.bits as usize) == 0) {
+        return;
+    }
+    var ps: ZPaintStruct;
+    let dc = BeginPaint(u.hwnd, &mut ps);
+    if ((dc as usize) != 0) {
+        var info = zrt_bitmap_info(u.w, u.h);
+        let ignored = StretchDIBits(dc, 0, 0, u.w, u.h, 0, 0, u.w, u.h, u.bits, &mut info, 0,
+            13369376);
+        let ignored_end = EndPaint(u.hwnd, &mut ps);
+    }
+}
+
+fn zrt_ui_wndproc(hwnd: *mut u8, message: u32, wparam: usize, lparam: isize) -> isize {
+    let u = zrt_ui_from_hwnd(hwnd);
+    if (message == 15) {
+        if ((u as usize) != 0) {
+            zrt_ui_blit(u);
+        } else {
+            var ps: ZPaintStruct;
+            let dc = BeginPaint(hwnd, &mut ps);
+            let ignored = EndPaint(hwnd, &mut ps);
+        }
+        return 0;
+    }
+    if (message == 16) {
+        if ((u as usize) != 0) {
+            zrt_ui_push(u, 3, 0, 0, 0, 0);
+        }
+        let ignored = DestroyWindow(hwnd);
+        return 0;
+    }
+    if (message == 2) {
+        if ((u as usize) != 0) {
+            u.hwnd = 0 as usize as *mut u8;
+            zrt_ui_push(u, 3, 0, 0, 0, 0);
+        }
+        return 0;
+    }
+    if (message == 256) {
+        if ((u as usize) != 0) {
+            let next = (u.key_tail + 1) % 64;
+            if (next != u.key_head) {
+                u.key_queue[u.key_tail as usize] = wparam as i32;
+                u.key_tail = next;
+            }
+        }
+        return 0;
+    }
+    if (message == 258) {
+        if ((u as usize) != 0) {
+            let next = (u.char_tail + 1) % 64;
+            if (next != u.char_head) {
+                u.char_queue[u.char_tail as usize] = wparam as i32;
+                u.char_tail = next;
+            }
+        }
+        return 0;
+    }
+    if (message == 513 or message == 512 or message == 514) {
+        if ((u as usize) != 0) {
+            let next = (u.mouse_tail + 1) % 64;
+            if (next != u.mouse_head) {
+                let buttons: u32 = if (message == 513) {
+                    1
+                } else {
+                    0
+                };
+                let x = (lparam as usize & 65535) as u32;
+                let y = ((lparam as usize >> 16) & 65535) as u32;
+                let packed = x | (y << 16) |(buttons << 30);
+                u.mouse_queue[u.mouse_tail as usize] = packed as i32;
+                u.mouse_tail = next;
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+fn zrt_utf8_wide(s: ZStrView, out: [*]u16, cap: i32) -> i32 {
+    if ((out as usize) == 0 or cap <= 0) {
+        return 0;
+    }
+    * (out + 0) = 0;
+    if ((s.ptr as usize) == 0 or s.len == 0) {
+        return 0;
+    }
+    var len = s.len;
+    if (len >(cap - 1) as usize) {
+        len = (cap - 1) as usize;
+        while (len > 0 and ((*(s.ptr + len)) & 192) == 128) {
+            len -= 1;
+        }
+    }
+    var n = MultiByteToWideChar(65001, 8, s.ptr as [*]u8, len as i32, out, cap - 1);
+    if (n <= 0) {
+        var i: usize = 0;
+        n = 0;
+        while (i < len and n < cap - 1) {
+            let ch = *(s.ptr + i);
+            if ((ch & 192) != 128) {
+                *(out + n as usize) = if (ch < 128) {
+                    ch as u16
+                } else {
+                    63
+                };
+                n += 1;
+            }
+            i += 1;
+        }
+    }
+    * (out + n as usize) = 0;
+    return n;
+}
+
+pub fn zrt_ui_open(w: i32, h: i32, title: ZStrView) -> u64 {
+    let state = zrt_ui_state();
+    if ((state as usize) == 0) {
+        return 0;
+    }
+    if (w <= 0 or h <= 0 or w > 8192 or h > 8192) {
+        state.err = -4031;
+        return 0;
+    }
+    var slot: i32 = -1;
+    var i: usize = 0;
+    while (i < 8) {
+        if (state.items[i].used == 0) {
+            slot = i as i32;
+            break;
+        }
+        i += 1;
+    }
+    if (slot < 0) {
+        state.err = -4030;
+        return 0;
+    }
+    if (state.class_registered == 0) {
+        var wc: ZWndClass;
+        zrt_zero((&mut wc) as *mut u8, @sizeOf(ZWndClass));
+        wc.wndproc = zrt_ui_wndproc;
+        wc.instance = GetModuleHandleA(0 as usize as [*]u8);
+        wc.cursor = LoadCursorA(0 as usize as *mut u8, 32512 as usize as [*]u8);
+        wc.background = GetStockObject(4);
+        wc.class_name = (&ZRT_UI_CLASS[0]) as [*]u16;
+        if (RegisterClassW(&mut wc) == 0) {
+            state.err = -4030;
+            return 0;
+        }
+        state.class_registered = 1;
+    }
+    var title_buf: [512]u16;
+    let ignored_title = zrt_utf8_wide(title, (&mut title_buf[0]) as [*]u16, 512);
+    let u = &mut state.items[slot as usize];
+    zrt_zero(u as *mut u8, @sizeOf(ZWinUi));
+    u.w = w;
+    u.h = h;
+    u.hwnd = CreateWindowExW(0, (&ZRT_UI_CLASS[0]) as [*]u16, (&mut title_buf[0]) as [*]u16,
+        13565952, -2147483648, -2147483648, w + 16, h + 39, 0 as usize as *mut u8, 0 as usize as *mut u8,
+        GetModuleHandleA(0 as usize as [*]u8), 0 as usize as *mut u8);
+    if ((u.hwnd as usize) == 0) {
+        zrt_ui_set_error(-4030);
+        return 0;
+    }
+    let screen = GetDC(0 as usize as *mut u8);
+    u.memdc = CreateCompatibleDC(screen);
+    var info = zrt_bitmap_info(w, h);
+    u.bmp = CreateDIBSection(screen, &mut info, 0, &mut u.bits, 0 as usize as *mut u8, 0);
+    let ignored_release = ReleaseDC(0 as usize as *mut u8, screen);
+    if ((u.memdc as usize) == 0 or (u.bmp as usize) == 0 or (u.bits as usize) == 0) {
+        zrt_ui_set_error(-4030);
+        return 0;
+    }
+    let ignored_select = SelectObject(u.memdc, u.bmp);
+    u.used = 1;
+    let ignored_show = ShowWindow(u.hwnd, 5);
+    let ignored_update = UpdateWindow(u.hwnd);
+    zrt_ui_set_error(0);
+    return slot as u64 + 1;
+}
+
+pub fn zrt_ui_close(handle: u64) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return;
+    }
+    if ((u.hwnd as usize) != 0) {
+        let ignored_destroy = DestroyWindow(u.hwnd);
+    }
+    if ((u.memdc as usize) != 0) {
+        let ignored_dc = DeleteDC(u.memdc);
+    }
+    if ((u.bmp as usize) != 0) {
+        let ignored_bmp = DeleteObject(u.bmp);
+    }
+    zrt_zero(u as *mut u8, @sizeOf(ZWinUi));
+}
+
+pub fn zrt_ui_width(handle: u64) -> i32 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return 0;
+    }
+    return u.w;
+}
+
+pub fn zrt_ui_height(handle: u64) -> i32 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return 0;
+    }
+    return u.h;
+}
+
+pub fn zrt_ui_clear(handle: u64, rgba: u32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.bits as usize) == 0) {
+        return;
+    }
+    let pixels = u.bits as *mut u32;
+    let n = u.w as usize * u.h as usize;
+    var i: usize = 0;
+    while (i < n) {
+        *(pixels + i) = rgba;
+        i += 1;
+    }
+}
+
+pub fn zrt_ui_fill_rect(handle: u64, x: i32, y: i32, w: i32, h: i32, rgba: u32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.bits as usize) == 0) {
+        return;
+    }
+    let pixels = u.bits as *mut u32;
+    var yy = y;
+    while (yy < y + h) {
+        if (yy >= 0 and yy < u.h) {
+            var xx = x;
+            while (xx < x + w) {
+                if (xx >= 0 and xx < u.w) {
+                    *(pixels + yy as usize * u.w as usize + xx as usize) = rgba;
+                }
+                xx += 1;
+            }
+        }
+        yy += 1;
+    }
+}
+
+fn zrt_ui_font(scale: i32) -> *mut u8 {
+    let px = 10 * scale;
+    return CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, (&ZRT_UI_FONT[0]) as [*]u16);
+}
+
+fn zrt_color_ref(rgba: u32) -> u32 {
+    let r = (rgba >> 16) & 255;
+    let g = (rgba >> 8) & 255;
+    let b = rgba & 255;
+    return r| (g << 8) |(b << 16);
+}
+
+pub fn zrt_ui_draw_text(handle: u64, x: i32, y: i32, s: ZStrView, rgba: u32, scale: i32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.memdc as usize) == 0) {
+        return;
+    }
+    let actual_scale: i32 = if (scale > 0) {
+        scale
+    } else {
+        1
+    };
+    let font = zrt_ui_font(actual_scale);
+    var old = 0 as usize as *mut u8;
+    if ((font as usize) != 0) {
+        old = SelectObject(u.memdc, font);
+    }
+    let ignored_mode = SetBkMode(u.memdc, 1);
+    let ignored_color = SetTextColor(u.memdc, zrt_color_ref(rgba));
+    if ((s.ptr as usize) != 0 and s.len > 0) {
+        var text: [1024]u16;
+        let n = zrt_utf8_wide(s, (&mut text[0]) as [*]u16, 1024);
+        if (n > 0) {
+            let ignored_text = TextOutW(u.memdc, x, y, (&mut text[0]) as [*]u16, n);
+        }
+    }
+    if ((font as usize) != 0) {
+        let ignored_select = SelectObject(u.memdc, old);
+        let ignored_font = DeleteObject(font);
+    }
+}
+
+pub fn zrt_ui_text_width(handle: u64, s: ZStrView, scale: i32) -> i32 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.memdc as usize) == 0 or scale < 1 or (s.ptr as usize) == 0 or s.
+        len == 0) {
+        return 0;
+    }
+    let font = zrt_ui_font(scale);
+    var old = 0 as usize as *mut u8;
+    if ((font as usize) != 0) {
+        old = SelectObject(u.memdc, font);
+    }
+    var text: [1024]u16;
+    let n = zrt_utf8_wide(s, (&mut text[0]) as [*]u16, 1024);
+    var size = ZWinSize { cx: 0, cy: 0 };
+    if (GetTextExtentPoint32W(u.memdc, (&mut text[0]) as [*]u16, n, &mut size) == 0) {
+        size.cx = n * 6 * scale;
+    }
+    if ((font as usize) != 0) {
+        let ignored_select = SelectObject(u.memdc, old);
+        let ignored_font = DeleteObject(font);
+    }
+    return size.cx;
+}
+
+pub fn zrt_ui_pixel(handle: u64, x: i32, y: i32) -> u32 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.bits as usize) == 0 or x < 0 or y < 0 or x >= u.w or y >= u.h) {
+        return 0;
+    }
+    let pixels = u.bits as *mut u32;
+    return *(pixels + y as usize * u.w as usize + x as usize);
+}
+
+pub fn zrt_ui_present(handle: u64) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0 or (u.hwnd as usize) == 0) {
+        return;
+    }
+    u.frames += 1;
+    let ignored_invalidate = InvalidateRect(u.hwnd, 0 as usize as *mut u8, 0);
+    let ignored_update = UpdateWindow(u.hwnd);
+}
+
+pub fn zrt_ui_poll_raw(handle: u64, out: *mut u8) -> i32 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        let state = zrt_ui_state();
+        if ((state as usize) != 0) {
+            state.err = -4032;
+        }
+        return -1;
+    }
+    if ((out as usize) == 0) {
+        let state = zrt_ui_state();
+        state.err = -4033;
+        return -1;
+    }
+    var message: ZWinMsg;
+    while (PeekMessageA(&mut message, 0 as usize as *mut u8, 0, 0, 1) != 0) {
+        let ignored_translate = TranslateMessage(&mut message);
+        let ignored_dispatch = DispatchMessageW(&mut message);
+    }
+    if (u.key_head != u.key_tail) {
+        let key = u.key_queue[u.key_head as usize];
+        u.key_head = (u.key_head + 1) % 64;
+        zrt_ui_push(u, 1, key, 0, 0, 0);
+    }
+    if (u.char_head != u.char_tail) {
+        let ch = u.char_queue[u.char_head as usize];
+        u.char_head = (u.char_head + 1) % 64;
+        zrt_ui_push(u, 5, ch, 0, 0, 0);
+    }
+    if (u.mouse_head != u.mouse_tail) {
+        let mouse = u.mouse_queue[u.mouse_head as usize] as u32;
+        u.mouse_head = (u.mouse_head + 1) % 64;
+        zrt_ui_push(u, 2, (mouse & 65535) as i32, ((mouse >> 16) & 16383) as i32, ((mouse >> 30)
+            & 1) as i32, 0);
+    }
+    if (u.inject_close != 0) {
+        u.inject_close = 0;
+        zrt_ui_push(u, 3, 0, 0, 0, 0);
+    }
+    if (u.ev_head == u.ev_tail) {
+        return 0;
+    }
+    let dst = out as *mut i32;
+    let event = u.evq[u.ev_head as usize];
+    * (dst + 0) = event.kind;
+    * (dst + 1) = event.a;
+    * (dst + 2) = event.b;
+    * (dst + 3) = event.c;
+    * (dst + 4) = event.d;
+    u.ev_head = (u.ev_head + 1) % 64;
+    return 1;
+}
+
+pub fn zrt_ui_inject_char(handle: u64, ch: i32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return;
+    }
+    let next = (u.char_tail + 1) % 64;
+    if (next != u.char_head) {
+        u.char_queue[u.char_tail as usize] = ch;
+        u.char_tail = next;
+    }
+}
+
+pub fn zrt_ui_inject_key(handle: u64, key: i32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return;
+    }
+    let next = (u.key_tail + 1) % 64;
+    if (next != u.key_head) {
+        u.key_queue[u.key_tail as usize] = key;
+        u.key_tail = next;
+    }
+}
+
+pub fn zrt_ui_inject_mouse(handle: u64, x: i32, y: i32, buttons: i32) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return;
+    }
+    let next = (u.mouse_tail + 1) % 64;
+    if (next != u.mouse_head) {
+        let packed = (x as u32 & 65535)| ((y as u32 & 16383) << 16) |((buttons as u32 & 1) << 30);
+        u.mouse_queue[u.mouse_tail as usize] = packed as i32;
+        u.mouse_tail = next;
+    }
+}
+
+pub fn zrt_ui_inject_close(handle: u64) -> void {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) != 0) {
+        u.inject_close = 1;
+    }
+}
+
+pub fn zrt_ui_frame_count(handle: u64) -> u64 {
+    let u = zrt_ui_get(handle);
+    if ((u as usize) == 0) {
+        return 0;
+    }
+    return u.frames;
+}
+
+pub fn zrt_ui_error() -> i32 {
+    let raw = zrt_load_state((&ZRT_UI_STATE[0]) as *mut u64) as usize as *mut ZWinUiState;
+    if ((raw as usize) == 0) {
+        return 0;
+    }
+    return raw.err;
+}
+
+pub fn zrt_ui_mode() -> i32 {
+    return 1;
+}

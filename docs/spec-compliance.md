@@ -17648,3 +17648,41 @@ libs/mysql/    z.pkg, src/mysql.z, src/protocol.z, examples/basic.z, tests/mysql
 **默认后端 Z 化** ✓（附 711）
 **"全部完成自举"**：编译工具链 ✓ + 默认后端 ✓ + 平台层（核心/非核心/网络/线程/时间）✓
 **剩余**：C 运行时**其余边角**（如 Win32 专用面、更多 POSIX 边角）的 Z 化 ✗（后续切片）
+
+## 附 714：M3-343（2026-12-14）— **Win32 平台层 Z 化**（`runtime/zrt_win.z`，2283 行）
+
+### 一、实现（新文件 `runtime/zrt_win.z`，2283 行）
+
+**主 `zrt_win.c` 平台 API 118 个公开符号全覆盖**：
+- HeapAlloc/ReAlloc/Free 分配与计数
+- GetStdHandle/WriteFile/ReadFile、CRT 默认 CRLF 文本行为、print/panic/exit/argv/env
+- 错误表、查找、静态槽、原子
+- QPC/Sleep/wall clock
+- 临界区/条件变量
+- CreateThread/WaitForSingleObject/TLS scope/spawn/detach
+- BCrypt、通道、文件、WinSock
+- **完整 GUI**（窗口、DIB、GDI 文本、消息泵、注入）✓
+
+### 二、与 C 运行时**逐字节一致**（我复核）
+
+| 项 | 结果 |
+|---|---|
+| Windows 实机 `win_probe`（core/alloc/error/find/static/atomics/mutex/channel/thread/random/file/env/args/time/net-errors/GUI）| stdout/stderr **SHA256 相同**、退出码 **23/23** ✅ |
+| `examples/hello.z` | stdout **SHA256 相同**、退出码 **0/0** ✅ |
+| 六组 panic/bounds/overflow/arith/null/exit | stdout/stderr **逐项相同**、退出码一致 ✅ |
+| `z check` / `z fmt --check` | ok / rc=0 ✅ |
+
+### 三、**"全部完成自举"最终状态**
+
+| 项 | 状态 |
+|---|---|
+| 编译工具链（lex/parse/check/codegen/driver）| **全部 Z** ✅ |
+| **默认后端** | **Z 自举后端**（具名回退 C）✅ |
+| **POSIX 平台层** | **Z**（核心/非核心/网络/线程/时间，3596 行）✅ |
+| **Win32 平台层** | **Z**（118 个公开符号，2283 行）✅ |
+
+### 四、边界（如实）
+
+- `runtime/zrt_win_http.c`（HTTP/WebSocket）与 `runtime/zrt_process_win.c`（子进程）**未 Z 化**（33 符号）✗
+- CLI 仍无直接 library/object + C-symbol export 模式（对象构建沿用临时 main + objcopy ✓ 未改编译器 ✓）
+- 未覆盖 OOM、超 4GiB 单次 IO、外部 CRT printf 混排等极端路径 ✗
