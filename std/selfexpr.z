@@ -17154,7 +17154,12 @@ fn fe_raii_register(code: *mut u8, c0: usize, src: str, sym: usize, err: *mut bo
     if (sym >= FE_MAX_SYMS) {
         return c;
     }
-    let si = *(ctx + FE_CTX_VKIND + sym);
+    var si = *(ctx + FE_CTX_VKIND + sym);
+    // `?S` 的本地布局是 tag + 完整结构体 payload；SEID = S 的池下标 + 1。
+    // 普通 `?usize` 的 SEID = 0，仍走原来的非 RAII 路径。
+    if (si == FE_VK_OPTL and *(ctx + FE_CTX_SEID + sym) != 0) {
+        si = *(ctx + FE_CTX_SEID + sym) - 1;
+    }
     if (si >= FE_MAX_STRUCTS or *(ctx + FE_CTX_ENUMS + si) != 0 or *(ctx + FE_CTX_ARR + sym) !=
         0) {
         return c;
@@ -17203,13 +17208,51 @@ fn fe_raii_emit(code: *mut u8, c0: usize, src: str, sym: usize, err: *mut bool, 
     c = cg_test_rax(code, c);
     let jskip = c;
     c = cg_jcc(code, c, 0x84); // owned == 0：已 move / 已显式 deinit / 未初始化
+    var jnone = usize_max();
+    var si = *(ctx + FE_CTX_VKIND + sym);
+    var vbase = *(ctx + FE_CTX_VBASE + sym);
+    if (si == FE_VK_OPTL and *(ctx + FE_CTX_SEID + sym) != 0) {
+        si = *(ctx + FE_CTX_SEID + sym) - 1;
+        c = cg_ld_q(code, c, vbase); // optional tag：none 不触碰未构造的 payload
+        c = cg_test_rax(code, c);
+        jnone = c;
+        c = cg_jcc(code, c, 0x84);
+        vbase += 1;
+    }
     c = cg_st_imm_q(code, c, flag, 0); // 先消费，防止清理路径重复进入
-    c = fe_raii_aggregate_emit(code, c, src, *(ctx + FE_CTX_VKIND + sym), *(ctx + FE_CTX_VBASE +
-        sym), err, cs, cto, ctl, nc, ctx);
+    c = fe_raii_aggregate_emit(code, c, src, si, vbase, err, cs, cto, ctl, nc, ctx);
     if (*err) {
         return c;
     }
     cg_patch_rel32(code, jskip + 2, c);
+    if (jnone != usize_max()) {
+        cg_patch_rel32(code, jnone + 2, c);
+    }
+    return c;
+}
+
+/// 链式调用的隐藏接收者只活到当前表达式。先保存 rax 中的字段/方法结果，
+/// 再执行析构并恢复结果；显式 deinit/move 通过同一个 owned 槽跳过清理。
+fn fe_raii_temp_finish(code: *mut u8, c0: usize, src: str, sym: usize, ns_snap: usize, err: *mut bool,
+    so: *mut usize, sl: *mut usize, ns: *mut usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize,
+    nc: *mut usize, ctx: *mut usize) -> usize {
+    var c = c0;
+    if (*(ctx + FE_CTX_RLB + sym) != 0) {
+        let save = cg_slot_take(ctx, 1);
+        if (save == usize_max()) {
+            *err = true;
+            return c;
+        }
+        c = cg_st_q(code, c, save);
+        c = fe_raii_emit(code, c, src, sym, err, cs, cto, ctl, nc, ctx);
+        if (*err) {
+            return c;
+        }
+        c = cg_ld_q(code, c, save);
+        // 隐藏临时符号的清理项一定是当前表尾；立即移除，绝不能拖到函数退出。
+        * (ctx + FE_CTX_DEF_N) = *(ctx + FE_CTX_DEF_N) - 1;
+    }
+    fe_sym_rollback(ctx, so, sl, ns, ns_snap);
     return c;
 }
 
@@ -28842,11 +28885,59 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
             * pos = sx_scan_ident(src, *pos);
             let vl0 = *pos - vo0;
             ce_skip_ws(src, pos);
-            // 类型标注 `: TYPE`（只跳过标注文本：值/槽布局仍由初始化表达式决定）。
+            // 类型标注文本要保留：`?S = null` 需要 tag + 完整 payload 槽。
+            let ann_o0 = *pos;
             fe_skip_type_annot(src, pos);
+            let ann_e0 = *pos;
             if (vl0 > 0 and ce_peek(src, *pos) == 61) {
                 *pos += 1;
                 ce_skip_ws(src, pos);
+                // `let x: ?S = null;`：payload 不构造，但 RAII 仍登记；清理时先看 tag。
+                if (kw_at(src, *pos, "null")) {
+                    var ap0 = ann_o0;
+                    ce_skip_ws(src, &mut ap0);
+                    if (ap0 < ann_e0 and src[ap0] == 58) {
+                        ap0 += 1;
+                        ce_skip_ws(src, &mut ap0);
+                    }
+                    if (ap0 < ann_e0 and src[ap0] == 63) {
+                        ap0 += 1;
+                        ce_skip_ws(src, &mut ap0);
+                        let at0 = sx_scan_ident(src, ap0);
+                        let asi0 = fe_ctx_find_struct(ctx, src, ap0, at0 - ap0);
+                        if (asi0 != usize_max() and *(ctx + FE_CTX_ENUMS + asi0) == 0) {
+                            let abase0 = cg_slot_take(ctx, *(ctx + FE_CTX_ST_NF + asi0) + 1);
+                            if (abase0 == usize_max() or fe_sym_full(*ns)) {
+                                *err = true;
+                                return c;
+                            }
+                            var az0: usize = 0;
+                            while (az0 < *(ctx + FE_CTX_ST_NF + asi0) + 1) {
+                                c = cg_st_imm_q(code, c, abase0 + az0, 0);
+                                az0 += 1;
+                            }
+                            let aidx0 = *ns;
+                            * (so + aidx0) = vo0;
+                            * (sl + aidx0) = vl0;
+                            * (ctx + FE_CTX_VKIND + aidx0) = FE_VK_OPTL;
+                            * (ctx + FE_CTX_VBASE + aidx0) = abase0;
+                            * (ctx + FE_CTX_SEID + aidx0) = asi0 + 1;
+                            * (ctx + FE_CTX_ARR + aidx0) = 0;
+                            * (ctx + FE_CTX_RLB + aidx0) = 0;
+                            * ns += 1;
+                            c = fe_raii_register(code, c, src, aidx0, err, ctx);
+                            if (*err) {
+                                return c;
+                            }
+                            * pos += 4;
+                            ce_skip_ws(src, pos);
+                            if (ce_peek(src, *pos) == 59) {
+                                *pos += 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let to0 = *pos;
                 * pos = sx_scan_ident(src, *pos);
                 let tl0 = *pos - to0;
@@ -31507,6 +31598,12 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                             put32le(code, c + 1, 0);
                             c += 5;
                             * (code + (joks5 + 1)) = ((c as i64) - ((joks5 + 2) as i64)) as u8;
+                            // 只有成功路径才拥有 sret payload；错误传播在上面已经跳走，
+                            // 因而不会对未构造的字段执行 deinit。
+                            c = fe_raii_register(code, c, src, *ns - 1, err, ctx);
+                            if (*err) {
+                                return c;
+                            }
                             ce_skip_ws(src, pos);
                             if (ce_peek(src, *pos) == 59) {
                                 *pos += 1;
@@ -31689,6 +31786,21 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                     if (*err) {
                         return c;
                     }
+                    if (cret5 != usize_max()) {
+                        let owner5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
+                        if (owner5 == usize_max()) {
+                            *err = true;
+                            return c;
+                        }
+                        // 清理项对两条路径可见，但初始 owned=0；成功分支才置 1。
+                        c = fe_raii_register(code, c, src, owner5, err, ctx);
+                        if (*err) {
+                            return c;
+                        }
+                        if (*(ctx + FE_CTX_RLB + owner5) != 0) {
+                            c = cg_st_imm_q(code, c, *(ctx + FE_CTX_RLB + owner5) - 1, 0);
+                        }
+                    }
                     ce_skip_ws(src, pos);
                     if (not fe_kw(src, *pos, "catch")) {
                         *err = true;
@@ -31746,6 +31858,14 @@ fn fe_block_inner(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut
                         * (code + c) = 0x75; // jne 错误路径（rel8 回填）
                         * (code + (c + 1)) = 0;
                         c += 2;
+                        let ownerS5 = fe_sym_find(so, sl, *ns, src, vo5, vl5);
+                        if (ownerS5 == usize_max()) {
+                            *err = true;
+                            return c;
+                        }
+                        if (*(ctx + FE_CTX_RLB + ownerS5) != 0) {
+                            c = cg_st_imm_q(code, c, *(ctx + FE_CTX_RLB + ownerS5) - 1, 1);
+                        }
                         let jends5 = c;
                         * (code + c) = 0xe9; // jmp 结束（成功：字段已经在变量槽里）
                         put32le(code, c + 1, 0);
@@ -39112,7 +39232,7 @@ fn fe_arg_reg_direct(code: *mut u8, c0: usize, src: str, pos: *mut usize, nargs:
 /// 在已经物化到临时 sret 槽的结构体上读取标量字段链。
 /// `*pos` 指向第一个 `.`；嵌套结构体字段只推进槽原点，最终仍须落到标量。
 fn fe_temp_struct_field(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut bool, ctx
-    : *mut usize, base0: usize, si0: usize) -> usize {
+    : *mut usize, base0: usize, si0: usize, cs: *mut usize, cto: *mut usize, ctl: *mut usize, nc: *mut usize) -> usize {
     var c = c0;
     var base = base0;
     var si = si0;
@@ -39125,6 +39245,56 @@ fn fe_temp_struct_field(code: *mut u8, c0: usize, src: str, pos: *mut usize, err
         if (fa == fo) {
             fe_diag("selfexpr", "error[E0901]: 结构体返回值的字段链 ", src, q, 0, "：`.` 之后缺少字段名");
             * err = true;
+            return c;
+        }
+        // 零参方法也是临时链的一种：接收者就是已物化的 base，调用结果留 rax，
+        // 由外层在读取结果后立即清理临时结构体。
+        var mq = fa;
+        ce_skip_ws(src, &mut mq);
+        if (mq < @len(src) and src[mq] == 40) {
+            var close = mq + 1;
+            ce_skip_ws(src, &mut close);
+            if (close >= @len(src) or src[close] != 41) {
+                fe_diag("selfexpr", "error[E0901]: 结构体返回值上的方法链 `", src, fo, fa - fo,
+                    "`：只支持零实参方法（带实参的链式调用需要额外形参 ABI）");
+                * err = true;
+                return c;
+            }
+            let mfi = fe_method_resolve(ctx, src, fo, fa - fo, si);
+            if (mfi == usize_max() or *(ctx + FE_CTX_FN_F + mfi) != 0) {
+                fe_diag("selfexpr", "error[E0901]: 结构体返回值上的方法 `", src, fo, fa - fo,
+                    "`：不是已登记的不可失败方法，或接收者类型不匹配");
+                * err = true;
+                return c;
+            }
+            let rr = *(ctx + FE_CTX_FN_R + mfi);
+            if (rr != usize_max() and *(ctx + FE_CTX_ENUMS + rr) == 0) {
+                fe_diag("selfexpr", "error[E0901]: 结构体返回值上的方法 `", src, fo, fa - fo,
+                    "` 返回聚合：请先 `let` 绑定方法结果；这条临时链只交出标量");
+                * err = true;
+                return c;
+            }
+            if (mfi == fe_deinit_fn(ctx, src, si)) {
+                // 外层匿名符号的下标不可知；显式 deinit 的清理由调用方专门处理。
+                fe_diag("selfexpr", "error[E0901]: 临时结构体上的显式 deinit 暂不支持", src, fo, fa - fo, "");
+                * err = true;
+                return c;
+            }
+            c = cg_fslot(code, c, 0x48, 0x8d, 7, base);
+            if (*nc >= FE_MAX_CALLS) {
+                fe_name_it("error[E0901]: 调用点预算 FE_MAX_CALLS 用尽", "");
+                * err = true;
+                return c;
+            }
+            * (ctx + FE_CTX_CALLSRET + *nc) = 0;
+            * (cs + *nc) = c;
+            * (cto + *nc) = *(ctx + FE_CTX_FN_O + mfi);
+            * (ctl + *nc) = *(ctx + FE_CTX_FN_L + mfi);
+            * nc += 1;
+            * (code + c) = 0xe8;
+            put32le(code, c + 1, 0);
+            c += 5;
+            * pos = close + 1;
             return c;
         }
         let fi = fe_ctx_find_field(ctx, si, src, fo, fa - fo);
@@ -39945,10 +40115,19 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                         let dc_si = *(ctx + FE_CTX_FN_R + dc_fni);
                         if (dc_si != usize_max() and *(ctx + FE_CTX_ENUMS + dc_si) == 0) {
                             let dc_tb = cg_slot_take(ctx, *(ctx + FE_CTX_ST_NF + dc_si));
-                            if (dc_tb == usize_max()) {
+                            if (dc_tb == usize_max() or fe_sym_full(*ns)) {
                                 *err = true;
                                 return c0;
                             }
+                            let dc_ns_snap = *ns;
+                            let dc_sym = *ns;
+                            * (so + dc_sym) = 0;
+                            * (sl + dc_sym) = 0;
+                            * (ctx + FE_CTX_VKIND + dc_sym) = dc_si;
+                            * (ctx + FE_CTX_VBASE + dc_sym) = dc_tb;
+                            * (ctx + FE_CTX_ARR + dc_sym) = 0;
+                            * (ctx + FE_CTX_RLB + dc_sym) = 0;
+                            * ns += 1;
                             let dc_psav = *(ctx + FE_CTX_PSRET);
                             let dc_prsav = *(ctx + FE_CTX_PSREG);
                             * (ctx + FE_CTX_PSRET) = dc_tb;
@@ -39961,9 +40140,18 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             if (*err) {
                                 return dc_c;
                             }
+                            var dc_out = fe_raii_register(code, dc_c, src, dc_sym, err, ctx);
+                            if (*err) {
+                                return dc_out;
+                            }
                             * pos = dc_after;
-                            return fe_temp_struct_field(code, dc_c, src, pos, err, ctx, dc_tb,
-                                dc_si);
+                            dc_out = fe_temp_struct_field(code, dc_out, src, pos, err, ctx,
+                                dc_tb, dc_si, cs, cto, ctl, nc);
+                            if (*err) {
+                                return dc_out;
+                            }
+                            return fe_raii_temp_finish(code, dc_out, src, dc_sym, dc_ns_snap,
+                                err, so, sl, ns, cs, cto, ctl, nc, ctx);
                         }
                     }
                 }
@@ -40002,10 +40190,20 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                             let ch_rsi = *(ctx + FE_CTX_FN_R + ch_fni);
                             if (ch_rsi != usize_max() and *(ctx + FE_CTX_ENUMS + ch_rsi) == 0) {
                                 let ch_tb = cg_slot_take(ctx, *(ctx + FE_CTX_ST_NF + ch_rsi));
-                                if (ch_tb == usize_max()) {
+                                if (ch_tb == usize_max() or fe_sym_full(*ns)) {
                                     *err = true;
                                     return c0;
                                 }
+                                // 匿名符号只用于让既有 RAII 表认识这块隐藏 sret 空间。
+                                let ch_ns_snap = *ns;
+                                let ch_sym = *ns;
+                                * (so + ch_sym) = 0;
+                                * (sl + ch_sym) = 0;
+                                * (ctx + FE_CTX_VKIND + ch_sym) = ch_rsi;
+                                * (ctx + FE_CTX_VBASE + ch_sym) = ch_tb;
+                                * (ctx + FE_CTX_ARR + ch_sym) = 0;
+                                * (ctx + FE_CTX_RLB + ch_sym) = 0;
+                                * ns += 1;
                                 let ch_psav = *(ctx + FE_CTX_PSRET);
                                 let ch_psreg_sav = *(ctx + FE_CTX_PSREG);
                                 * (ctx + FE_CTX_PSRET) = ch_tb;
@@ -40015,6 +40213,10 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                     f_len, f_start, f_np, nf, cs, cto, ctl, nc, ctx);
                                 * (ctx + FE_CTX_PSRET) = ch_psav;
                                 * (ctx + FE_CTX_PSREG) = ch_psreg_sav;
+                                if (*err) {
+                                    return ch_c;
+                                }
+                                ch_c = fe_raii_register(code, ch_c, src, ch_sym, err, ctx);
                                 if (*err) {
                                     return ch_c;
                                 }
@@ -40084,6 +40286,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                             }
                                         }
                                         // rdi = &receiver（第 0 个字段的地址）
+                                        if (ch_fni2 == fe_deinit_fn(ctx, src, ch_si)) {
+                                            ch_c = fe_raii_disown(code, ch_c, ctx, ch_sym);
+                                        }
                                         ch_c = cg_fslot(code, ch_c, 0x48, 0x8d, 7, ch_base);
                                         if (ch_hasret) {
                                             ch_c = cg_lea_rdx(code, ch_c, ch_nt);
@@ -40107,7 +40312,9 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                         ch_c += 5;
                                         * pos = ch_close + 1;
                                         if (not ch_hasret) {
-                                            return ch_c; // 标量返回：rax 就是值
+                                            // 标量返回：先保住 rax，再在表达式结束析构隐藏接收者。
+                                            return fe_raii_temp_finish(code, ch_c, src, ch_sym,
+                                                ch_ns_snap, err, so, sl, ns, cs, cto, ctl, nc, ctx);
                                         }
                                         ch_base = ch_nt;
                                         ch_si = ch_rr;
@@ -40169,7 +40376,8 @@ fn fe_primary(code: *mut u8, c0: usize, src: str, pos: *mut usize, err: *mut boo
                                     ch_base += fe_fld_slot(ctx, src, ch_si, ch_fi);
                                     ch_c = cg_ld_q(code, ch_c, ch_base); // 标量字段 → rax
                                     * pos = ch_na2;
-                                    return ch_c;
+                                    return fe_raii_temp_finish(code, ch_c, src, ch_sym,
+                                        ch_ns_snap, err, so, sl, ns, cs, cto, ctl, nc, ctx);
                                 }
                                 fe_diag("selfexpr",
                                     "error[E0901]: 结构体返回值的链超过 FE_MAX_NEST_DEPTH 层", src, no, nl,

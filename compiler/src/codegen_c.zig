@@ -391,7 +391,7 @@ const DeferEntry = struct {
     code: []const u8 = "",
     /// RFC-0009: a scope is modelled as a cleanup entry so every exit path
     /// (return / error propagation / break / continue / fallthrough) unwinds it.
-    kind: enum { code, scope } = .code,
+    kind: enum { code, temporary, scope } = .code,
     scope_var: []const u8 = "",
 };
 
@@ -1940,6 +1940,52 @@ const Self = struct {
     fn consumeOwner(self: *Self, buf: *Buf, v: Val, consumed_ty: Ty) !void {
         if (!self.needsDeinit(consumed_ty)) return;
         if (v.owner_flag) |flag| try self.line(buf, "{s} = false;", .{flag});
+    }
+
+    /// Materialise an owning call result so field/method access has a stable
+    /// address. Its cleanup shares the defer stack, but is flushed at the end
+    /// of the enclosing statement rather than at lexical scope exit. Moving the
+    /// result into a local or parameter clears the same ownership flag.
+    fn trackOwnedTemporary(self: *Self, buf: *Buf, v: Val) !Val {
+        if (v.lvalue or v.owner_flag != null or !self.needsDeinit(v.ty)) return v;
+        const temp = try self.declareTemp(buf, v.ty, "z_tmp");
+        try self.line(buf, "{s} = {s};", .{ temp, v.text });
+        const flag = try self.tmp("z_own");
+        try self.line(buf, "bool {s} = true;", .{flag});
+        var cleanup = Buf.init(self.alloc);
+        const saved_indent = self.indent;
+        self.indent = 0;
+        defer self.indent = saved_indent;
+        try self.line(&cleanup, "if ({s}) {{", .{flag});
+        self.indent += 1;
+        try self.line(&cleanup, "{s} = false;", .{flag});
+        try self.emitDestroyCode(&cleanup, v.ty, temp, false);
+        self.indent -= 1;
+        try self.line(&cleanup, "}}", .{});
+        try self.defer_stack.append(.{ .scope = self.scope_seq, .kind = .temporary, .code = cleanup.items });
+        var out = v;
+        out.text = temp;
+        out.lvalue = true;
+        out.stable = true;
+        out.owner_flag = flag;
+        return out;
+    }
+
+    /// Finish only expression temporaries, retaining ordinary defers and owning
+    /// locals. Reverse order matches construction order; the guard also makes
+    /// early-exit cleanup and explicit deinit harmless if cleanup is emitted
+    /// again on an unreachable fallthrough path.
+    fn finishTemporaries(self: *Self, buf: *Buf, base: usize) !void {
+        var i = self.defer_stack.items.len;
+        while (i > base) {
+            i -= 1;
+            if (self.defer_stack.items[i].kind != .temporary) continue;
+            const code = self.defer_stack.items[i].code;
+            try self.line(buf, "{{", .{});
+            try self.raw(buf, code);
+            try self.line(buf, "}}", .{});
+            _ = self.defer_stack.orderedRemove(i);
+        }
     }
 
     fn trackOwnedLocal(self: *Self, buf: *Buf, name: []const u8, cname: []const u8, ty: Ty) !void {
@@ -5114,7 +5160,7 @@ const Self = struct {
                 if (x.callee.* == .ident and std.mem.startsWith(u8, x.callee.ident.name, "error.") and x.args.len == 1) {
                     return self.errorPayloadLit(buf, x.callee.ident.name["error.".len..], x.args[0]);
                 }
-                return self.callExpr(buf, e, x.callee, x.args);
+                return self.trackOwnedTemporary(buf, try self.callExpr(buf, e, x.callee, x.args));
             },
             .unary => |x| return self.unaryExpr(buf, x.op, x.operand, expect),
             .binary => |x| return self.binaryExpr(buf, e, x.op, x.lhs, x.rhs, expect),
@@ -6494,7 +6540,7 @@ const Self = struct {
         try self.emitPropagateUnion(buf, t);
         self.indent -= 1;
         try self.line(buf, "}}", .{});
-        return .{ .text = try self.fmt("{s}.val", .{t}), .ty = inner };
+        return .{ .text = try self.fmt("{s}.val", .{t}), .ty = inner, .owner_flag = v.owner_flag };
     }
 
     fn tryBlock(self: *Self, buf: *Buf, block: *const ast.Block) !Val {
@@ -6568,7 +6614,7 @@ const Self = struct {
         self.popScope();
         self.indent -= 1;
         try self.line(buf, "}}", .{});
-        return .{ .text = slot, .ty = rty };
+        return .{ .text = slot, .ty = rty, .owner_flag = v.owner_flag };
     }
 
     fn orelseExpr(self: *Self, buf: *Buf, e: *const ast.Expr, operand: *const ast.Expr, fallback: *const ast.Expr, expect: ?Ty) !Val {
@@ -7384,6 +7430,7 @@ const Self = struct {
     // =========================================================================
 
     fn stmt(self: *Self, buf: *Buf, s: *const ast.Stmt, auto_try: bool) anyerror!void {
+        const temporary_base = self.defer_stack.items.len;
         // §8.4.3.3: duplicate-check dedupe is scoped to one straight-line block.
         self.check_cache.clearRetainingCapacity();
         const z_ln = ast.stmtSpan(s).line;
@@ -7661,6 +7708,7 @@ const Self = struct {
             .for_stmt => |x| try self.forStmt(buf, x.binding, x.iter, x.body, auto_try, ast.stmtSpan(s).line),
             .block_stmt => |x| try self.blockScoped(buf, x.block, null, auto_try, null),
         }
+        try self.finishTemporaries(buf, temporary_base);
     }
 
     fn compoundAssign(self: *Self, buf: *Buf, target: Val, op: ast.AssignOp, val: Val, target_name: ?[]const u8) !void {

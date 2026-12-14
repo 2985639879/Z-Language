@@ -7,6 +7,10 @@ struct Inner {
         io.print_int(self.id);
         io.newline();
     }
+
+    fn get(self: &Inner) -> i64 {
+        return self.id;
+    }
 }
 
 struct Outer {
@@ -28,6 +32,34 @@ fn nested() -> void {
 
 fn optionals() -> void {
     let some: ?Inner = Inner { id: 10 };
+    let none: ?Inner = null;
+}
+
+fn mk(v: i64) -> Inner {
+    return Inner { id: v };
+}
+
+fn temporaries() -> void {
+    let x = mk(60).id;
+    let y = mk(61).get();
+    io.print_int(x);
+    io.newline();
+    io.print_int(y);
+    io.newline();
+}
+
+fn make() -> !Inner {
+    return Inner { id: 62 };
+}
+
+fn use_try() -> !void {
+    let value = try make();
+}
+
+fn use_catch() -> void {
+    let value = make() catch |e| {
+        return;
+    };
 }
 
 fn explicit() -> void {
@@ -44,5 +76,10 @@ fn main() -> i32 {
     optionals();
     explicit();
     passive();
+    temporaries();
+    use_try() catch |e| {
+        return 0;
+    };
+    use_catch();
     return 0;
 }

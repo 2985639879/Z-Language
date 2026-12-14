@@ -17464,3 +17464,37 @@ C 后端 `codegen_c.zig` 的 `defer_stack` 已统一覆盖**块尾/return/error/
 
 **RAII 已实现**：直接拥有值 ✓ + 嵌套字段/数组/optional some/error 成功 payload 的递归析构 ✓
 **内存模型**：**自动 RAII（Rust 式所有权，无 tracing GC）** ✓ —— 满足"自动但无 gc" ✓
+
+## 附 708：M3-337（2026-12-14）— **RAII 收尾**：未绑定临时值 + 自举通道 optional none/error 聚合 payload ✅
+
+### 一、能力
+
+- **未绑定临时值**：`factory().field`、`factory().method()` 的临时聚合在表达式结束即析构（复用 defer 栈）✓
+- **optional none/error 聚合 payload 的自举通道支持**：`?S = null` 用 tag + payload（none 跳过）；`try/catch !S` 成功 payload 自动析构、catch 错误路径以 owned=0 避免清理未构造值 ✓
+- **owner flag 协调** move、显式 `deinit` 与自动析构，消除双释放 ✓
+
+### 二、实测（参考/自举一致）
+
+| 用例 | 输出 |
+|---|---|
+| `mk(1).id` | **1 1** ✅ |
+| `mk(2).get()` | **2 2** ✅ |
+| `try !Res` / `catch !Res` | **30 30**（读取一次、析构一次）✅ |
+| optional none | **无析构输出** ✅ |
+| 综合 parity（`raii_nested.z`）| **99 42 10 99 20 30 60 61 60 61 62 62**（双通道一致）✅ |
+
+### 三、验收
+
+| 项 | 结果 |
+|---|---|
+| checker / codegen 单测 | 420/420、63/63 ✅ |
+| **完整门禁** | **384 passed / 0 failed**（`FAIL` 计数 = 0）✅ |
+| 自举验证 | **129 / 0** ✅ |
+| 三阶段自举 | **定点逐字节相同** ✅ |
+| `fmt_check` / `docs_check` | OK(429) / PASS ✅ |
+
+### 四、**RAII 全部完成** 🎯
+
+**自动内存管理（Rust 式所有权，无 tracing GC）**：
+直接拥有值 ✓ + 嵌套字段/数组/optional some/error 成功 payload 递归析构 ✓ + 未绑定临时值 ✓ + 自举通道全对齐 ✓
+**不泄漏、不双释放、无 tracing GC** ✓ 两通道逐字节一致 ✓ 门禁与自举三阶段全绿 ✓
